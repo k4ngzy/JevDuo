@@ -196,6 +196,7 @@ def load_attempts(episode: Path, cycles: list[dict], warnings: list) -> list[dic
     for path in sorted(paths):
         by_attempt = {}
         pending_tools = defaultdict(lambda: {"starts": [], "open": 0, "ambiguous": False})
+        seen_tool_call_ids = set()
         active_cycle = None
 
         for line, record in records(path):
@@ -208,10 +209,12 @@ def load_attempts(episode: Path, cycles: list[dict], warnings: list) -> list[dic
             elif event in {"tool_started", "tool_finished", "tool_failed"}:
                 key, attempt = attempt_for(record, line, path, by_attempt, active_cycle)
                 name = record.get("tool_name", "unknown")
-                pending = pending_tools[(key, name)]
+                tool_call_id = record.get("tool_call_id")
+                pending = pending_tools[(key, name, tool_call_id) if tool_call_id else (key, name)]
                 if event == "tool_started":
                     action = {
                         "name": name,
+                        "tool_call_id": tool_call_id,
                         "arguments": record.get("arguments"),
                         "result": None,
                         "status": "start_without_matched_result",
@@ -222,6 +225,14 @@ def load_attempts(episode: Path, cycles: list[dict], warnings: list) -> list[dic
                     pending["open"] += 1
                     if pending["open"] > 1:
                         pending["ambiguous"] = True
+                    if tool_call_id:
+                        identity = (key, tool_call_id)
+                        if identity in seen_tool_call_ids:
+                            pending["ambiguous"] = True
+                            warning = f"重复 tool_call_id={tool_call_id}；未猜测配对。"
+                            if warning not in attempt["warnings"]:
+                                attempt["warnings"].append(warning)
+                        seen_tool_call_ids.add(identity)
                 else:
                     matched = pending["open"] == 1 and not pending["ambiguous"]
                     if matched:
@@ -229,6 +240,7 @@ def load_attempts(episode: Path, cycles: list[dict], warnings: list) -> list[dic
                     else:
                         action = {
                             "name": name,
+                            "tool_call_id": tool_call_id,
                             "arguments": None,
                             "source": f"{path.relative_to(episode)}:{line}",
                         }

@@ -87,4 +87,51 @@ AX 与截图是分开的读取，不声称二者原子同步；应使用阶段�
 低层命令记录仍以 JSONL 为准，页面不重复嵌入成功回复的完整原始 HTTP 包。
 
 旧日志继续使用摘要展示，不补造缺失选项和图片；身份冲突不猜测关联，尾部损坏时显示
-可读前缀和警告。轨迹归档不自动生成训练正例；官方分数、实际候选合法性、交付及语义前后条件仍需另行审核。
+可读前缀和警告。轨迹归档不会仅因 Slow 报告 SUCCESS 就自动生成训练正例；官方分数、实际候选合法性、
+交付及语义前后条件仍需通过专用过滤入口。
+
+## GUI 蒸馏样本导出
+
+采集运行配置见打包的 `src/jevduo/execution/gui_distillation_example.json`；它只负责执行策略，
+正式样本仍必须来自官方评分 episode。在包含官方 `evaluation.json` / `episode.json` 的 run、job、batch 或单 episode 归档上执行：
+
+```bash
+.venv/bin/python scripts/export_jevduo_distillation.py /abs/path/to/run -o /new/output
+```
+
+默认只接受官方评分 `score == 1.0` 且已标记 `scored` 的 episode。导出器读取公开
+`view.json` 和 attempt 显式声明为 `teacher_eligible=true` 的 `model-observations-v1` 原始 trace；未由插件
+显式开放教师资格的来源（包括 General hybrid）一律隔离。导出保留教师实际看到的 system、
+精简请求、历史与截图，并将原始动作参数和执行时的坐标投影参数分开保存。执行型动作必须通过
+`(attempt_id, tool_call_id)` 与唯一、成功且安全的公共回执关联；旧的无 ID 归档不会按顺序猜测。
+还须核验原始参数与回执中的执行参数一致。归一化坐标使用当步记录的坐标系和屏幕尺寸重算后核验。
+原始参数与执行参数存在坐标变换而归档未记录投影时，该动作会被隔离。
+连续至少三次相同且前后图片几乎一致的动作会被隔离。`--history-steps`、`--screenshots`、`--episode`、
+`--attempt-id` 和 `--step` 可进一步收窄范围。
+
+输出包含 `samples.jsonl`、`rejected.jsonl`、`manifest.json` 和 `images/`；图片使用外链，不在 JSONL
+中重复 base64。输出目录必须不存在或为空，不会被覆盖。
+
+`input_text_slot` 的截图变化不能证明正确文本已进入目标字段，因此默认以 `text_unverified` 隔离。
+导出器会核对槽位参数及教师所见槽位文本和实际执行合同的绑定值。
+人工、OCR 或 VLM 复核后，可用 `--review review.json` 显式解除这一项隔离：
+
+```json
+{"schema_version": 1, "reviews": [
+  {"episode": "episodes/002", "attempt_id": "attempt-id",
+   "inference_id": "inference-id", "text_verified": true}
+]}
+```
+
+也支持按 `sample_id` 复核及每行一个 review 对象的 JSONL。复核不会绕过 reward、attempt、原子性、
+执行回执、当前/后续截图或重复无效果动作过滤。完整选项及 sidecar 说明见命令 `--help`。
+
+使用低于 `1.0` 的 `--min-reward` 时，部分得分的 episode 还须在同一 sidecar 中提供子项复核。
+`episode` 使用归档相对路径，`score` 必须等于官方得分，`subcriteria_evidence` 记录逐项通过依据。
+
+```json
+{"schema_version": 1, "reviews": [
+  {"episode": "episodes/002", "score": 0.9, "subcriteria_passed": true,
+   "subcriteria_evidence": {"Required form fields": "Official field checks passed"}}
+]}
+```

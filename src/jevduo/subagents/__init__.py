@@ -24,10 +24,11 @@ def __getattr__(name):
         return value
     if name == "BUILTIN_PLUGINS":
         from .general import plugin as general
+        from .gui import plugin as gui
         from .gui_jev import plugin as gui_jev
         from .user import plugin as user
 
-        value = (general, gui_jev, user)
+        value = (general, gui, gui_jev, user)
         globals()[name] = value
         return value
     raise AttributeError(name)

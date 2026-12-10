@@ -16,7 +16,8 @@ class SubagentBoundariesTest(unittest.TestCase):
 
         code = (
             "import sys; from jevduo.core.config_base import OrchestrationConfig; "
-            "assert not any(n.startswith(('jevduo.subagents.gui_jev', 'jevduo.subagents.general')) "
+            "assert not any(n.startswith(('jevduo.subagents.gui_jev', 'jevduo.subagents.general', "
+            "'jevduo.subagents.gui')) "
             "for n in sys.modules); "
             "assert OrchestrationConfig().subagents == {}"
         )

@@ -111,8 +111,8 @@ class FastRouterConfig(BaseModel):
     enabled: bool = False
     model: str | None = None
     max_attempts: int = Field(default=3, ge=1, le=10)
-    attempt_model_calls: int = Field(default=20, ge=2)
-    attempt_tool_calls: int = Field(default=25, ge=1)
+    attempt_model_calls: int = Field(default=50, ge=2)
+    attempt_tool_calls: int = Field(default=60, ge=1)
     timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
     verification_reserve_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
     capability_threshold: float = Field(default=0.7, ge=0, le=1)
@@ -121,6 +121,18 @@ class FastRouterConfig(BaseModel):
     preferred_agent: str = "gui_jev"
     fallback_agent: str | None = "general"
     allowed_tools: list[str] | None = None
+    require_declared_capabilities: bool = Field(default=False, exclude=True)
+    # Relative-advantage dispatch for the absolute-threshold dead zone: an
+    # uncalibrated absolute score can keep every candidate under
+    # capability_threshold while one candidate still dominates the field.
+    min_capability_floor: float = Field(default=0.5, ge=0, le=1, exclude=True)
+    dominance_margin: float = Field(default=0.2, gt=0, le=1, exclude=True)
+
+    @model_validator(mode="after")
+    def validate_relative_dominance_bounds(self) -> FastRouterConfig:
+        if self.min_capability_floor > self.capability_threshold:
+            raise ValueError("min_capability_floor cannot exceed capability_threshold")
+        return self
 
 
 class OrchestrationConfig(BaseModel):
@@ -137,7 +149,15 @@ class OrchestrationConfig(BaseModel):
     empty_response_retries: int = Field(default=2, ge=0, le=5)
     model_timeout_retries: int = Field(default=0, ge=0, le=5)
     fast_router: FastRouterConfig = Field(default_factory=FastRouterConfig)
+    slow_max_images: int = Field(default=8, ge=1, exclude=True)
+    slow_compact_images: int | None = Field(default=3, ge=1, exclude=True)
     subagents: dict[str, JsonObject] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_slow_image_compaction(self) -> OrchestrationConfig:
+        if self.slow_compact_images is not None and self.slow_compact_images >= self.slow_max_images:
+            raise ValueError("slow_compact_images must be smaller than slow_max_images")
+        return self
 
     def subagent_config(self, name: str) -> JsonObject:
         return self.subagents.get(name, {})

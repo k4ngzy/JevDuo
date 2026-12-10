@@ -30,6 +30,57 @@ class StandaloneRequestTest(unittest.TestCase):
             decision = config["harness"]["orchestration"]["subagents"]["gui_jev"]["decision"]
             self.assertEqual(decision["backend"], "typesafe")
 
+    def test_gui_distillation_profile_is_self_contained_and_reproducible(self):
+        profile_path = (
+            Path(__file__).resolve().parents[1]
+            / "src/jevduo/execution/gui_distillation_example.json"
+        )
+        profile = json.loads(profile_path.read_text())
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.dict(os.environ, {"JEVDUO_KIMI_API_KEY": "fixture-private"}, clear=True),
+        ):
+            path = create_request(
+                Path(temporary) / "invocation",
+                endpoint="http://127.0.0.1:5000",
+                desktop_instance_id="desktop",
+                query="collect one GUI episode",
+                config=profile,
+                cycles=20,
+                seconds=10800,
+            )
+            request = read(path, "request")
+            config = json.loads(Path(request["config_path"]).read_text())
+
+        orchestration = config["harness"]["orchestration"]
+        router = orchestration["fast_router"]
+        # Slow dispatches directly while gui and general(coding) are the only two
+        # executors: blind capability scores plus fallback_agent: null discarded
+        # whole cycles. The router settings stay recorded for re-enabling it.
+        self.assertFalse(router["enabled"])
+        self.assertEqual(router["model"], "jev-latest")
+        self.assertEqual(router["preferred_agent"], "gui")
+        self.assertIsNone(router["fallback_agent"])
+        self.assertTrue(router["require_declared_capabilities"])
+        self.assertEqual(router["attempt_model_calls"], 50)
+        self.assertEqual(router["attempt_tool_calls"], 60)
+        self.assertEqual(orchestration["subagent_steps_per_cycle"], 60)
+        self.assertEqual(orchestration["slow_max_images"], 8)
+        self.assertEqual(orchestration["slow_compact_images"], 3)
+        self.assertEqual(orchestration["subagents"]["general"]["mode"], "coding")
+        self.assertTrue(orchestration["subagents"]["general"]["forbid_desktop_control"])
+        self.assertTrue(orchestration["subagents"]["gui"]["atomic_actions"])
+        self.assertEqual(orchestration["subagents"]["gui"]["coordinate_type"], "qwen25")
+        self.assertIsNone(orchestration["subagents"]["gui"]["max_history_length"])
+        self.assertFalse(orchestration["subagents"]["gui_jev"]["enabled"])
+        self.assertEqual(config["models"]["default"], "k3.1-pro-high")
+        self.assertEqual(config["models"]["apis"]["k3.1-pro-high"]["reasoning_effort"], "high")
+        self.assertEqual(config["model"]["model"], "k3.1-pro")
+        self.assertEqual(request["remaining_budget"]["cycles"], 20)
+        self.assertEqual(request["remaining_budget"]["seconds"], 10800)
+        self.assertNotIn("fixture", json.dumps(config))
+        self.assertNotIn("api_key", config["models"]["apis"]["k3.1-pro-high"])
+
     def test_default_registry_uses_private_environment_keys_and_clamps_budget(self):
         with (
             tempfile.TemporaryDirectory() as temporary,

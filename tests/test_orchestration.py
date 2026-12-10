@@ -16,7 +16,7 @@ from nexau.archs.llm.llm_config import LLMConfig
 from nexau.archs.main_sub.agent_context import GlobalStorage
 from nexau.archs.main_sub.config import AgentConfig
 from nexau.archs.main_sub.execution.hooks import BeforeModelHookInput
-from nexau.core.messages import Role
+from nexau.core.messages import ImageBlock, Message, Role, TextBlock
 
 from jevduo.agentinfra.context.adapters.provider_guard import (
     ProviderContextBudgetGuard,
@@ -43,6 +43,7 @@ from jevduo.agents.desktop.services.session_state import RoundStateStore
 from jevduo.agents.desktop.session import JevDuoRoundCoordinator
 from jevduo.core.budget import AgentStepBudget
 from jevduo.core.config import JevDuoAppConfig
+from jevduo.core.config_base import OrchestrationConfig
 from jevduo.core.coordinates import CoordinateTarget, coordinate_policy_context_values, policy_from_config
 from jevduo.core.enums import CoordinateSpace, ResultStatus
 from jevduo.core.models import CommandExecutionResultRecord, ObservationContext, RoundInput
@@ -131,7 +132,7 @@ class ScriptedModel:
         messages = kwargs["build_envelope"]([], None)
         self.prompts.append(messages)
         prompt = messages[-1].content[0].text
-        if not prompt.startswith("{"):
+        if not (prompt.startswith("{") or prompt.startswith("Your decision was rejected before execution.")):
             response = "local model response"
         else:
             payload = {}
@@ -155,6 +156,8 @@ class ScriptedModel:
                     cycle = dict(cycle)
                     if cycle.get("subagent_result_ref") is not None:
                         cycle["subagent_result"] = results[cycle["subagent_result_ref"]]
+                    if "attempt_result_refs" in cycle:
+                        cycle["results"] = [results[ref] for ref in cycle["attempt_result_refs"]]
                     for name in ("decision", "final_verification"):
                         ref = cycle.get(f"{name}_ref")
                         if ref is not None:
@@ -177,6 +180,8 @@ class ScriptedModel:
             payload["history"] = history
             self.contexts.append(payload)
             action = next(self.actions)
+            if callable(action):
+                action = action(payload)
             response = json.dumps(
                 {
                     "action": action["action"],
@@ -425,7 +430,7 @@ class OrchestrationTest(unittest.IsolatedAsyncioTestCase):
             '{"max_cycles": 4, "max_seconds": 600, "max_model_calls": 100, "max_tool_calls": 1000, '
             '"min_subagent_steps": 0, "subagent_steps_per_cycle": null, "empty_response_retries": 2, '
             '"model_timeout_retries": 0, "fast_router": {"enabled": false, "model": null, '
-            '"max_attempts": 3, "attempt_model_calls": 20, "attempt_tool_calls": 25, '
+            '"max_attempts": 3, "attempt_model_calls": 50, "attempt_tool_calls": 60, '
             '"timeout_seconds": 30, "verification_reserve_seconds": 60, "capability_threshold": 0.7, '
             '"preference_margin": 0.1, "progress_threshold": 0.7, "preferred_agent": "gui_jev", '
             '"fallback_agent": "general", "allowed_tools": null}, '
@@ -436,6 +441,14 @@ class OrchestrationTest(unittest.IsolatedAsyncioTestCase):
             '"trajectory": {"enabled": true, "screenshots": true}, "desktop": {}, "options": {}, '
             '"limits": {}, "launch_args": {}}}}',
         )
+        self.assertNotIn("slow_max_images", initial.content[0].text)
+        self.assertNotIn("slow_compact_images", initial.content[0].text)
+        self.assertEqual(
+            (self.config.orchestration.slow_max_images, self.config.orchestration.slow_compact_images),
+            (8, 3),
+        )
+        with self.assertRaises(ValueError):
+            OrchestrationConfig(slow_max_images=8, slow_compact_images=8)
 
     async def test_empty_pool_is_configuration_error(self):
         result = await self.run_script([{"action": "FAIL", "reason": "no_subagent_available"}])
@@ -832,6 +845,37 @@ class OrchestrationTest(unittest.IsolatedAsyncioTestCase):
         ports = self.factory.build_round_runtime(options=DesktopRuntimeOptions()).step_runtime.step_executor
         with self.assertRaisesRegex(RuntimeError, "empty provider"):
             ports._model_envelope([], [{"name": "click"}])
+
+    async def test_slow_image_compaction_is_not_applied_to_subagents_or_storage(self):
+        runtime = self.make_runtime([])
+        await runtime.session_runtime.hydrate()
+        ports = runtime.step_runtime.step_executor
+        ports.model.run_step = AsyncMock(return_value=SimpleNamespace())
+        messages = [
+            Message(
+                role=Role.USER,
+                content=[TextBlock(text=f"observation-{index}"), ImageBlock(url=f"image-{index}")],
+            )
+            for index in range(9)
+        ]
+        context = SimpleNamespace(
+            cursor=SimpleNamespace(session_id="test", session_step=0, round_num=1, round_step=0)
+        )
+
+        async def images_for(agent_path):
+            ports.model.run_step.reset_mock()
+            await ports._model_attempt(messages, lambda: None, context, agent_path, None)
+            envelope = ports.model.run_step.await_args.kwargs["build_envelope"]([], None)
+            return sum(
+                isinstance(block, ImageBlock) for message in envelope for block in message.content
+            )
+
+        self.assertEqual(await images_for("orchestrator"), 3)
+        self.assertEqual(await images_for("subagents/general/attempt"), 9)
+        self.assertEqual(
+            sum(isinstance(block, ImageBlock) for message in messages for block in message.content),
+            9,
+        )
 
     async def test_real_model_executor_suppresses_raw_mcp_and_counts_hooks(self):
         self.config.agent_mcp_servers = [{"name": "EnvironmentActionServer"}]

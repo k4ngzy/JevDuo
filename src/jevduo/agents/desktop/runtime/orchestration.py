@@ -383,11 +383,20 @@ class DesktopOrchestrationPorts:
 
     def project(self, context, final_cycle=None):
         assert self.observation is not None
-        if self.budget.config.fast_router.enabled:
-            from .planning import planning_messages
+        planning = self.budget.config.fast_router.enabled
+        decision_type = PlanningDecision if planning else SlowDecision
+        if planning:
+            from .planning import planning_initial, planning_system
 
-            return planning_messages(self, context, final_cycle=final_cycle)
-        system = SLOW_ROUTER_PROMPT + "\nSchema: " + json.dumps(SlowDecision.model_json_schema())
+            system = planning_system()
+            initial = planning_initial(self, context)
+        else:
+            system = SLOW_ROUTER_PROMPT + "\nSchema: " + json.dumps(SlowDecision.model_json_schema())
+            initial = {
+                "task": context.query,
+                "available_subagents": self.registry.descriptors(),
+                "budget": self.service.app_config.orchestration.model_budget(),
+            }
         system += (
             " Context is an append-only task conversation. Historical observations, budgets and notes "
             "describe their recorded time. Use the latest current_state event as current authority. "
@@ -414,17 +423,11 @@ class DesktopOrchestrationPorts:
         conversation.extend(
             [
                 Message(role=Role.SYSTEM, content=[TextBlock(text=system)]),
-                event_message(
-                    {
-                        "task": context.query,
-                        "available_subagents": self.registry.descriptors(),
-                        "budget": self.service.app_config.orchestration.model_budget(),
-                    }
-                ),
+                event_message(initial),
             ],
             event_id="initial",
         )
-        events = SlowContextEvents(conversation)
+        events = SlowContextEvents(conversation, decision_type=decision_type)
         cycles = self.cycle_history(context.cursor.round_num)
         if final_cycle is not None:
             cycles.append(final_cycle)
@@ -436,6 +439,21 @@ class DesktopOrchestrationPorts:
             "usage": self.state.usage.model_dump(),
             "seconds_left": self.budget.seconds_left(),
         }
+        if (pending_write := self.state.pending_write) is not None:
+            payload["pending_write"] = {
+                **pending_write.model_dump(mode="json"),
+                "delivery_refs": {
+                    status: pending_write.evidence_ref(status)
+                    for status in ("delivered", "not_delivered")
+                },
+                "instruction": (
+                    "Desktop writes are suspended until this delivery is resolved. Inspect the current screen "
+                    "or use a read-only subgoal. Check the actual effect, including any submission. Only if "
+                    "the evidence establishes whether the write occurred, "
+                    "explain that evidence in verification and cite the current observation_id and exactly one "
+                    "delivery_ref in evidence_refs. If delivery remains uncertain, keep inspecting or report FAIL."
+                ),
+            }
         if final_cycle is not None:
             payload["instruction"] = (
                 "This is terminal verification of the final execution cycle. Inspect the fresh observation "
@@ -567,10 +585,16 @@ class DesktopOrchestrationPorts:
         raise AssertionError("unreachable model retry state")
 
     async def _model_attempt(self, messages, charge, context, agent_path, tool_definitions):
-        from jevduo.subagents.helpers import configure_tools
+        from jevduo.subagents.helpers import active_screenshots, configure_tools
 
         if agent_path == "orchestrator":
-            pin_slow_references(messages)
+            decision_type = PlanningDecision if self.budget.config.fast_router.enabled else SlowDecision
+            pin_slow_references(messages, decision_type=decision_type)
+            messages = active_screenshots(
+                messages,
+                max_images=self.budget.config.slow_max_images,
+                compact_images=self.budget.config.slow_compact_images,
+            )
         return await self.model.run_step(
             agent_kind="orchestrator",
             session_id=context.cursor.session_id,
@@ -580,7 +604,13 @@ class DesktopOrchestrationPorts:
             ),
             envelope_messages=lambda envelope: envelope,
             before_provider_call=charge,
-            configure_agent=(lambda config: configure_tools(config, tool_definitions))
+            configure_agent=(
+                lambda config: configure_tools(
+                    config,
+                    tool_definitions,
+                    agent_id=agent_path.split("/")[1] if agent_path.startswith("subagents/") else "general",
+                )
+            )
             if tool_definitions
             else None,
             context={
@@ -606,14 +636,13 @@ class DesktopOrchestrationPorts:
     async def run_model_step(self, context):
         messages = list(context.prompt)
         planning = self.budget.config.fast_router.enabled
-        conversation = None if planning else self._slow_conversation()
+        conversation = self._slow_conversation()
         decision_type = PlanningDecision if planning else SlowDecision
         current = self.observation_ref()
         for attempt in range(3):
             response = await self.infer(messages, lambda: self.budget.charge("model_calls"), context)
             reply = Message(role=Role.ASSISTANT, content=[TextBlock(text=response)])
-            if conversation is not None:
-                conversation.append(reply)
+            conversation.append(reply)
             try:
                 decision = decision_type.model_validate_json(response)
                 if decision.observation_id != current["observation_id"]:
@@ -625,6 +654,14 @@ class DesktopOrchestrationPorts:
                     and self.clarification_spec() is None
                 ):
                     raise ValueError("user_clarification_unavailable")
+                if (
+                    isinstance(decision, PlanningDecision)
+                    and decision.contract is not None
+                    and self.budget.config.fast_router.require_declared_capabilities
+                    and not decision.contract.user_question
+                    and not decision.contract.required_capabilities
+                ):
+                    raise ValueError("Declare the capabilities required for the next subgoal")
                 if (
                     not planning
                     and decision.action == "CONTINUE"
@@ -646,6 +683,20 @@ class DesktopOrchestrationPorts:
                         )
                     else:
                         raise ValueError("SUCCESS must cite the current observation ID")
+                if (pending_write := self.state.pending_write) is not None:
+                    resolved = [
+                        status for status in ("delivered", "not_delivered")
+                        if pending_write.evidence_ref(status) in decision.evidence_refs
+                    ]
+                    if resolved:
+                        if len(resolved) != 1 or current["observation_id"] not in decision.evidence_refs:
+                            raise ValueError("Cite one delivery_ref and the current observation to resolve a write")
+                        self.state.pending_write = None
+                        self.journal.write(
+                            "write_delivery_verified", self.state,
+                            pending_write=pending_write.model_dump(mode="json"), delivery=resolved[0],
+                            observation_id=current["observation_id"], verification=decision.verification,
+                        )
                 return decision
             except (ValidationError, ValueError) as error:
                 if attempt == 2:
@@ -675,11 +726,8 @@ class DesktopOrchestrationPorts:
                         )
                     ],
                 )
-                if conversation is None:
-                    messages.extend([reply, correction])
-                else:
-                    conversation.append(correction)
-                    messages = conversation.snapshot()
+                conversation.append(correction)
+                messages = conversation.snapshot()
         raise AssertionError("unreachable decision recovery state")
 
     async def dispatch_tools(self, context, model_result, *, routed=False) -> DispatchResult:
@@ -752,7 +800,11 @@ class DesktopOrchestrationPorts:
             contract=contract,
             observation=self.observation_ref(),
             notes=self.memory.active_entries(context.cursor.round_num),
-            history=execution_history(self.cycle_history(context.cursor.round_num), prior_attempts),
+            history=(
+                execution_history(self.cycle_history(context.cursor.round_num), prior_attempts)
+                if agent.spec.retain_history
+                else []
+            ),
             prior_attempts=prior_attempts,
             intent=routing.decision.contract.model_copy(deep=True) if routing is not None else None,
         )
@@ -857,6 +909,7 @@ class DesktopOrchestrationPorts:
                         "purpose": "selection",
                     },
                 ),
+                guarded_writes=agent.spec.guarded_writes,
             )
             self.state.pending = request
             self.state.pending_usage = scoped.usage

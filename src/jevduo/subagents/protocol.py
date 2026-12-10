@@ -6,10 +6,10 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol, Self
+from typing import Annotated, Literal, Protocol, Self
 
 from nexau.core.messages import Message
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_validator
 
 from jevduo.core.json_types import JsonObject
 
@@ -47,6 +47,7 @@ class SubgoalIntent(ContractModel):
     goal: str = Field(min_length=1)
     success_criteria: list[str] = Field(min_length=1)
     constraints: list[str] = Field(default_factory=list)
+    required_capabilities: list[str] = Field(default_factory=list)
     budget: SubgoalBudget
     application: str | None = None
     text: list[str] | None = None
@@ -143,6 +144,15 @@ class CycleRecord(ContractModel):
     routing: list[RouteDecision] = Field(default_factory=list)
 
 
+class PendingWrite(ContractModel):
+    attempt_id: str
+    tool_call_id: str
+    tool_name: str
+
+    def evidence_ref(self, delivery: str) -> str:
+        return f"{delivery}:{self.attempt_id}:{self.tool_call_id}"
+
+
 class OrchestrationState(ContractModel):
     round_num: int
     started_at: float
@@ -150,6 +160,7 @@ class OrchestrationState(ContractModel):
     pending: SubagentRequest | None = None
     pending_usage: Usage = Field(default_factory=Usage)
     previous_result: SubagentResult | None = None
+    pending_write: PendingWrite | None = None
     # Cancelled attempts precede the next completed cycle at this session step.
     interrupted_cycles: dict[int, list[CycleRecord]] = Field(default_factory=dict)
     attempted_subgoals: list[str] = Field(default_factory=list)
@@ -169,6 +180,30 @@ class SlowContext(ContractModel):
     available_subagents: list[JsonObject]
 
 
+class InputTextSlot(ContractModel):
+    slot_id: StrictInt = Field(ge=0)
+    replace: StrictBool = Field(
+        default=False,
+        description="If true, select all (Ctrl+A) and delete existing field content before pasting.",
+    )
+    press_enter: StrictBool = Field(
+        default=False,
+        description="If true, press Enter immediately after pasting the slot text.",
+    )
+
+
+class Wait(ContractModel):
+    seconds: StrictInt = Field(default=1, ge=1, le=60)
+
+
+ScreenExtent = Annotated[StrictInt, Field(ge=1)]
+
+
+class CoordinateProjection(ContractModel):
+    coordinate_type: Literal["relative", "qwen25"]
+    screen_size: tuple[ScreenExtent, ScreenExtent]
+
+
 class SubagentRuntime(Protocol):
     """The sole effectful interface supplied to a trusted plugin.
 
@@ -179,7 +214,14 @@ class SubagentRuntime(Protocol):
     async def observe(self) -> JsonObject: ...
     async def observe_for_trajectory(self) -> JsonObject: ...
     async def execute(
-        self, tool_name: str, arguments: JsonObject, *, sensitive: bool = False, readonly: bool = False
+        self,
+        tool_name: str,
+        arguments: JsonObject,
+        *,
+        sensitive: bool = False,
+        readonly: bool = False,
+        tool_call_id: str | None = None,
+        coordinate_projection: CoordinateProjection | None = None,
     ) -> JsonObject: ...
     async def infer(self, prompt: str) -> str: ...
     async def infer_messages(self, messages: list[Message]) -> Message: ...
@@ -201,6 +243,28 @@ class SubagentSpec:
     bind_input: Callable[[SubgoalIntent], JsonObject] = lambda _intent: {}
     role: Literal["executor", "clarification"] = "executor"
     model_purpose: str = "tools"
+    retain_history: bool = True
+    guarded_writes: tuple[str, ...] = ()
+    capability_tools: tuple[tuple[str, str], ...] = ()
+    capability_inputs: tuple[tuple[str, str], ...] = ()
+
+    def capabilities_for(self, contract: SubgoalContract) -> tuple[str, ...]:
+        """Project capabilities through the tools and inputs actually bound for an attempt."""
+        available = set(contract.allowed_tools)
+        required_tools = dict(self.capability_tools)
+        required_inputs = dict(self.capability_inputs)
+        return tuple(
+            capability
+            for capability in self.capabilities
+            if (
+                required_tools.get(capability) is None
+                or required_tools[capability] in available
+            )
+            and (
+                required_inputs.get(capability) is None
+                or bool(contract.agent_input.get(required_inputs[capability]))
+            )
+        )
 
     def descriptor(self) -> JsonObject:
         return {
@@ -227,6 +291,7 @@ class TrajectorySource(ContractModel):
     format: Literal["events-v1", "model-observations-v1"]
     path: str = Field(min_length=1)
     agent_path: str | None = None
+    teacher_eligible: bool = False
 
     @model_validator(mode="after")
     def require_model_selector(self) -> Self:
@@ -246,6 +311,8 @@ class TrajectorySession:
 class BaseSubagent:
     """Trusted plugin defaults; effects still pass through the scoped runtime."""
 
+    teacher_eligible = False
+
     async def execute_tool(self, name, arguments, *, max_seconds, request):
         raise ValueError(f"tool_not_handled:{name}")
 
@@ -261,6 +328,7 @@ class BaseSubagent:
                 format="model-observations-v1",
                 path=str(Path(ctx.model_trace_path)),
                 agent_path=ctx.model_agent_path,
+                teacher_eligible=self.teacher_eligible,
             ),)
         return nullcontext(TrajectorySession(sources=sources))
 

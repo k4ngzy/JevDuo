@@ -1,0 +1,106 @@
+{
+  "models": {
+    "default": "k3.1-pro-high",
+    "apis": {
+      "k3.1-pro-high": {
+        "base_url": "http://100.103.250.129:8080/v1",
+        "model": "k3.1-pro",
+        "api_key_env": "JEVDUO_KIMI_API_KEY",
+        "max_tokens": 65536,
+        "max_retries": 0,
+        "timeout_seconds": 600,
+        "stream": false,
+        "reasoning_effort": "high",
+        "direct_api": true
+      }
+    }
+  },
+  "model": {
+    "name": "k3.1-pro-high"
+  },
+  "harness": {
+    "name": "jevduo-gui-distillation",
+    "max_steps": 20,
+    "max_wall_seconds": 10800,
+    "execution": {
+      "no_tool_call_attempts": 1,
+      "model_response_recovery": true
+    },
+    "context_management": {
+      "mode": false
+    },
+    "evaluation": {
+      "enabled": false
+    },
+    "observation": {
+      "a11y_enabled": false,
+      "primary_screen_only": true
+    },
+    "prompt": {
+      "history_window_rounds": 100,
+      "screenshot_window_images": 3,
+      "include_initial_observation_image": true,
+      "include_subsequent_observation_images": true
+    },
+    "coordinate": {
+      "input_space": "image_pixels",
+      "clamp_to_bounds": true
+    },
+    "desktop": {
+      "backend": "osworld",
+      "command_timeout_seconds": 300,
+      "screenshot_timeout_seconds": 30,
+      "retry_times": 3,
+      "retry_interval_seconds": 3
+    },
+    "orchestration": {
+      "max_cycles": 20,
+      "subagent_steps_per_cycle": 60,
+      "slow_max_images": 8,
+      "slow_compact_images": 3,
+      "min_subagent_steps": 30,
+      "model_timeout_retries": 2,
+      "max_model_calls": 1300,
+      "max_tool_calls": 1000,
+      "max_seconds": 10800,
+      "fast_router": {
+        "enabled": false,
+        "model": "jev-latest",
+        "preferred_agent": "gui",
+        "fallback_agent": null,
+        "require_declared_capabilities": true,
+        "max_attempts": 3,
+        "attempt_model_calls": 50,
+        "attempt_tool_calls": 60
+      },
+      "subagents": {
+        "gui": {
+          "enabled": true,
+          "atomic_actions": true,
+          "coordinate_type": "qwen25",
+          "screen_size": [
+            1920,
+            1080
+          ],
+          "num_max_images": 8,
+          "num_compact_images": 3,
+          "max_history_length": null,
+          "history_slide_chunk": 10
+        },
+        "general": {
+          "enabled": true,
+          "mode": "coding",
+          "max_steps": 50,
+          "num_max_images": 8,
+          "num_compact_images": 3,
+          "forbid_desktop_control": true
+        },
+        "gui_jev": {
+          "enabled": false
+        }
+      }
+    },
+    "evaluation_reserve_seconds": 600,
+    "inactivity_timeout_seconds": 720
+  }
+}

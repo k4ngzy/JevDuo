@@ -28,6 +28,8 @@ job_specs/
 
 # 开发过程方案、AI 审阅稿与阶段执行日志（本地留档，不入库）
 docs/dev/
+docs/refactor/
+docs/kev/
 
 # harness
 .claude

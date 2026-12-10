@@ -7,6 +7,7 @@
   "user_simulator_enabled": false,
   "scenarios": [
     "general",
+    "gui",
     "gui_jev",
     "phases",
     "lost_response",
@@ -18,6 +19,7 @@
     "loopback model and desktop endpoints",
     "fixture credentials and model names",
     "scripted /vm/agent-desktop executable",
+    "gui_jev compatibility scenarios explicitly disable gui and re-enable gui_jev",
     "reduced cycle, time, model and tool budgets"
   ],
   "normalization": [

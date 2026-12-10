@@ -3,7 +3,7 @@
 启用 [Fast Router](FAST_ROUTER.md) 后，Slow 定义目标和验收条件，框架根据 Fast 提供的
 执行能力与进展信号派发子代理。两种模式共用插件、工具隔离和清理协议。
 
-提供编排框架、插件协议和可选的 `gui_jev`、`general` 适配器。Subagent Registry 默认空；
+提供编排框架、插件协议和可选的 `gui`、`gui_jev`、`general` 适配器。Subagent Registry 默认空；
 按各插件配置显式注册。`game_jev` 尚未实现。Desktop 唯一执行模式为编排模式；
 本工程根目录 `config.yaml` 配置了预算并启用两个插件。
 
@@ -72,7 +72,14 @@ Token usage 保留在 LLM trace，目前不提供 token 或金额硬预算。
 `async run(request, runtime) -> SubagentResult`，通过
 `app.facade.runtime_factory.subagents.register(plugin)` 显式注册。
 `input_model` 使用 Pydantic 校验插件参数，Registry 校验协议、能力和必需工具。
-没有动态发现；`gui_jev` 和 `general` 由配置显式注册，测试中的 Fake 不注册到生产环境。
+没有动态发现；`gui`、`gui_jev` 和 `general` 由配置显式注册，测试中的 Fake 不注册到生产环境。
+
+GUI/General 的模型可见启动请求通过共享 `render_subagent_request()` 投影：只保留原始任务、当前合同、
+应用、有效 notes、窗口元信息、可选文本槽位和当前子目标最近两次精简尝试；不序列化全量 history 或
+重复 intent，观察路径不进入该 JSON。GUI/General 通过声明式 `retain_history=False` 让内部 history
+同样为空；需要完整恢复与防重放历史的插件（如 Jev）保留默认行为。
+文本槽位和近期历史也随原生模型 trace 进入轨迹，供后续蒸馏筛选；只有高奖励 episode 才应作为 SFT
+正样本，协议错误、blocked/failed 和未确认写入需要按文档策略过滤。
 
 `runtime.observe()`、`execute(tool_name, arguments)`、`infer(prompt)` 绑定当前任务环境。
 普通 execute 显式绑定 `DesktopNativeActionExecutor` 并透传桌面坐标策略。
@@ -97,7 +104,10 @@ Slow 在同一题内保留独立对话。规则、响应 schema、原始任务�
 只加入一次。子 agent 结果以 `subagent_result` 事件保存完整内容，cycle 回执和当前状态
 通过会话内 `ref` 引用同一份结果；同一 attempt 的内容变化会产生新版本，不覆盖旧回执。
 cycle 用 `decision_ref` 指向已有的原始 Slow 回答，框架调整的子目标预算单独记录为
-`contract_budget_override`；无法精确对应原回答的恢复记录保留完整决策。
+`contract_budget_override`；无法精确对应原回答的恢复记录保留完整决策。直派与 Fast Router planning
+共用这套追加式对话，最终核验指令只追加到最新 `current_state.instruction`，不改 SYSTEM。planning
+的 cycle 投影排除内部 `attempts` 合同和 `routing` 分数，改用 `attempt_result_refs` 与 outcome 摘要；
+完整的合同、路由和结果仍只保留在审计记录中。
 
 notes 按 key 追加变化事件，未变化的内容不重发。`current_state.notes_refs` 给出当前有效
 notes 的完整引用清单，删除也有明确事件。压缩前将最近结果、对应已派发决策及当前有效
@@ -313,8 +323,8 @@ redacted，Jev 返回的动作摘要沿用原包的文本脱敏；Slow 模型 tr
 
 `general` 参考同目录树下 `OSWorld/mm_agents/kimi` 的 GUI/hybrid 能力与原生工具调用协议，
 独立实现有预算的子目标循环，不导入整个 OSWorld 工程，不增加模型密钥或新的模型选择。
-它复用父 Slow 的模型配置、fallback、上下文管理、reasoning replay 策略和 LLM trace。
-在父 Slow 的 provider 工具面仍为空的同时，general 的单次推理单独声明原生 function tools，
+它复用父 Slow 的模型配置、fallback、上下文管理和 LLM trace；历史 reasoning 是否回放可由
+下方的 `history_type` 控制。在父 Slow 的 provider 工具面仍为空的同时，general 的单次推理单独声明原生 function tools，
 推理层不能直接执行工具；返回后统一通过 ScopedRuntime 执行。
 
 ```yaml
@@ -323,13 +333,41 @@ harness:
     subagents:
       general:
         enabled: true
-        mode: hybrid  # gui 只开放截图和 GUI 操作
+        mode: hybrid  # gui=视觉；hybrid=视觉+命令；coding=纯命令/文件/数据
+        max_steps: 300
+        fail_on_max_steps: false
+        coordinate_type: absolute  # 也可为 relative 或 qwen25
+        screen_size: [1920, 1080]  # null 表示读取每次实际截图尺寸
+        max_history_length: 100
+        history_type: thought_history
+        history_slide_chunk: 10
+        num_max_images: 8
+        num_compact_images: 3
+        # tool_result_max_chars: 20000  # 可选，仅截断模型回放，不改原始结果
+      gui:
+        enabled: true
       gui_jev:
         enabled: true
 ```
 
-本工程 `config.yaml` 已同时开启 `subagents.gui_jev.enabled` 和 `subagents.general.enabled`，
-运行时两个插件一起注册，由 Slow 选择每轮执行者。当前默认模型为 `k3.1-pro`，general 继承
+这些字段承接 OSWorld-V2 PR494 的 Agent 侧配置，但不迁移独立模型端点、密钥、生成参数、
+HTTP 重试、`ask_user` 或 runner/VM 配置；它们仍分别由全局模型、user 子代理和执行入口负责。
+`max_steps` 是单次 General attempt 的本地模型轮次上限，实际额度仍取它与共享模型/工具/时间
+预算的较小值；`fail_on_max_steps: true` 只让子目标以 `blocked/max_steps_exhausted` 返回，
+不直接判定整任务失败。`max_history_length` 按完整 assistant/tool 事务并按
+`history_slide_chunk` 分块裁剪，保留 system、原始 request 和最新观察。`history_type` 不含
+`thought` 时不回放历史 reasoning。`num_compact_images` 启用分块图片压缩；General、GUI 和 Slow
+默认均为 `num_max_images: 8`、`num_compact_images: 3`，即超过 8 张时批量压回 3 张，随后数轮保持
+前缀稳定。启用压缩时必须满足 `1 <= compact_images < max_images`；Slow 对应字段为
+`slow_max_images/slow_compact_images`。`tool_result_max_chars` 默认不截断。
+
+归一化坐标只扩展 General 原有的字面量 GUI DSL，不开放 PR494 的任意 Python；
+`relative` 使用 0–1，`qwen25` 使用 0–1000，执行前转换为配置尺寸或实际截图的绝对像素。
+这些内部执行字段不会进入 Slow 的 `budget.general`，因此增加配置本身不会改变父级模型输入。
+
+本工程 `config.yaml` 已启用 `subagents.gui.enabled` 和 `subagents.general.enabled`，并禁用
+`subagents.gui_jev.enabled`；运行时由 Slow 在支持受控文本槽位的 `gui` 与 General 之间选择执行者。
+插件配置模型中的 `gui` 仍默认关闭，只有显式启用时才加入候选。当前默认模型为 `k3.1-pro`，general 继承
 该模型配置，与父 Slow 共用。`jevduo` app 示例和配置模型中插件仍默认关闭。
 当前只支持 `desktop.backend: osworld`，所有 GUI/Python/Bash 都发往当前任务 VM 的
 `desktop.osworld.vm_ip/server_port`；没有控制器主机执行或另起 VM 的回退。
@@ -340,6 +378,21 @@ harness:
 |---|---|---|
 | gui | 截图坐标点击、拖拽、画布操作、快捷键、文本 | `execute_pyautogui_code` |
 | hybrid | 上述 GUI 操作，加文件检查、Bash/Python 脚本及结果核验 | `execute_pyautogui_code`，需要命令时另加 `run_command` |
+| coding | 纯 Bash/Python、文件、API、数据和 artifact 核验，无视觉能力 | `run_command` |
+
+`coding` 模式不注册截图或坐标工具，启动和每步命令后都不读取或追加截图，也不执行内部
+`runtime.observe()`；其 `last_observation` 为空字典，初始 `observation_id` 仍保留在 `evidence_refs`，
+父级在下一次 Slow/Fast Router 验收前补拍新鲜观察。采轨迹配置使用该模式时必须把
+`fast_router.fallback_agent` 设为 `null`，避免视觉子目标盲派给纯 coding 执行者。
+
+`coding` 模式不注册 GUI 工具，但 Shell 仍能调用 `xdotool`、`wmctrl`、`scrot` 等隐式 X11 客户端，
+在 Slow 的子目标契约显式要求时重建一条桌面操控链，从而截流 `gui` 轨迹。GUI 蒸馏采数配置
+可设 `subagents.general.forbid_desktop_control: true`（默认 `false`，生产行为不变，且
+`exclude=True` 不进入模型可见预算）：开启后每条 guest 命令都以 `env -u DISPLAY -u XAUTHORITY
+-u WAYLAND_DISPLAY` 前缀投递，结构性阻断所有依赖显示环境的工具，纯文件、OCR 与计算命令零误伤。
+该开关要求 `mode: coding`，否则配置校验失败。同 UID 下模型若被显式指令仍可手工拼出
+`DISPLAY=:0`，浏览器远程调试端口（CDP）也不受此开关影响；彻底切断需要 Infra 侧在 VM 准备阶段
+按 run 封锁调试端口，两层互为防线。
 
 等待动作需要额外允许 `wait_for_state`。`take_screenshot`、`finish_task` 是子循环的观察与终止接口，
 不需要加入 execute 白名单。`agent_id` 为 `general`，`agent_input` 必须为 `{}`。
@@ -347,37 +400,86 @@ GUI 模式在模型工具面和执行端均拒绝 `run_command`；hybrid 也受�
 主 Slow 继续进行语义规划和验收；支持的语义 GUI 操作优先交给 `gui_jev`，其他操作可作为
 有界子目标交给 general，不会在 Jev 失败时隐式重放其动作。
 
+### 像素 GUI 与受控文本槽位 Subagent
+
+`gui` 以 OSWorld-V2 PR494 的 Kimi GUI mode 为执行策略来源，但仍是 JevDuo 的有界子代理：
+支持截图、像素 PyAutoGUI、受控文本槽位、等待和结束，不提供 Shell、`ask_user` 或独立模型配置。
+它保留直线调用、字面量参数和白名单 AST DSL，不开放循环、赋值、任意 Python 或嵌套调用。
+自由文本仍不能由 GUI 模型生成；精确字符串由 Slow 通过 `intent.text`（Fast Router）或直派合同的
+`agent_input={"text": [...]}` 提供。启动输入将其渲染为带整数 `slot_id` 的只读 `text_slots`，
+模型调用 `input_text_slot` 时只能给出索引、`replace` 和 `press_enter`，执行层从原合同查表，
+不会信任模型传入的文本字段。guest 使用固定脚本和 JSON argv 传递 Unicode/换行文本，并在同一
+Python 进程内先准备并确认剪贴板，再按需清空、粘贴和执行可选 Enter；剪贴板准备失败不会清空旧内容，越界索引不会触发远程执行。
+
+```yaml
+harness:
+  orchestration:
+    subagents:
+      gui:
+        enabled: true
+        max_steps: 300
+        atomic_actions: true
+        coordinate_type: absolute
+        max_history_length: 100
+        num_max_images: 8
+        num_compact_images: 3
+```
+
+插件配置模型中的 `gui` 默认关闭，本工程根配置已显式启用；未配置或 `enabled: false` 时不进入
+Slow 的候选或 budget。它支持与 General 相同的
+`max_steps/fail_on_max_steps`、坐标/屏幕尺寸、历史/reasoning、图片压缩和 `tool_result_max_chars`
+配置，类默认值同样保持绝对坐标、8/3 分块图片窗口和共享预算优先；内部字段不会进入 Slow budget。
+
+允许点击、拖拽、滚动、鼠标按下/释放，以及 Enter、Tab、Esc、方向键、Home/End、PageUp/PageDown、
+功能键和控制/修饰键。`hotkey` 可组合 Ctrl/Alt/Win 等修饰键形成非文本快捷键，例如
+`hotkey('ctrl', 's')`、`hotkey('alt', 'f4')`。以下路径在投递前直接拒绝：
+
+- `write`、`typewrite`、所有 `pyperclip` 操作；
+- `press('a')`、`keyDown('v')` 等字符键，以及空格；
+- Ctrl/Command/Win 加 C、V、X、Insert 等复制、剪切、粘贴组合，以及 Shift+Insert/Delete；
+- Ctrl+Space 和其他未列入控制白名单的按键；普通 Backspace/Delete 仅用于删除选中项或单个多余字符。
+
+没有所需槽位时应返回明确 blocker，不能通过字符键、模型代码中的剪贴板或粘贴绕过。`input_text_slot`
+由框架内部使用剪贴板，与模型可写的 PyAutoGUI DSL 是两条隔离路径。`gui` 与 General 一样经过
+`ScopedRuntime` 计费和截止控制，采用单次投递、`delivery=unknown` 防重放和父级新观察核验；
+文本或普通 GUI 脚本的非零退出都按可能已部分执行的 `unsafe_to_replay` 处理，并立即交回父级；
+默认 `atomic_actions: true` 要求每次 GUI 代码调用恰好执行一个 PyAutoGUI 动作，避免批量部分失败后重发整批。
+`finish_task(success)` 不等于整任务成功。
+
 ### Slow 的路由优先级
 
 实际 system prompt 位于
 [`prompt/orchestration.py`](../src/jevduo/agents/desktop/prompt/orchestration.py)，
 由 `DesktopOrchestrationPorts.project()` 拼接当前响应 schema 和预算策略后发送。
-两个插件的 `SubagentSpec.description` 通过 `available_subagents` 同时进入 Slow 的输入；
-本次一起扩写了 Jev 和 general 的能力、工具合同及限制，避免提示与执行器能力脱节。
+三个插件的 `SubagentSpec.description` 通过 `available_subagents` 同时进入 Slow 的输入；
+插件分别声明 Jev、像素/槽位 GUI 和 General 的能力、工具合同及限制，避免提示与执行器能力脱节。
 
-默认优先将支持的 GUI 工作交给 Jev：应用发现、菜单和设置、文档/表单字段、列表与
-AX 暴露的对象选择、支持的快捷键、标准打开/保存及确认流程。多行/中文输入、应用复杂、
-任务步骤较多，或父观察只有截图，都不构成直接跳到 general 的理由。AX 能力尚未知时，
-通常先给 Jev 一个可以发现界面并安全推进的有界目标；已知是无法表达的纯画布动作或
-命令任务，则可直接走合适的 general 子目标，不要求无意义的试错。
+默认优先将桌面 UI 工作交给 `gui`：截图坐标、菜单和对话框、画布对象、滚动、导航/控制键、
+搜索和已知文本的表单填写。`gui_jev` 只在显式启用后作为 AX 与原生能力补充；General 处理文件、
+命令、数据或注册模式明确支持的补位工作。不要为了等待 Jev 或 General 先试错而绕过可胜任的 `gui`。
 
-混合任务按能力交接：general 处理明确需要截图坐标或命令的部分，完成后优先回到 Jev
-做后续支持的编辑、对话框和保存。比如 Jev 打开 Impress、选择幻灯片和进入格式对话框；
-general 仅处理无 AX 身份的画布手势；其余标准控件及保存再交回 Jev。合同需要说明
-具体缺口与交还条件。提高 Jev 承担的工作比例，不靠增加无效调用或反复重派相同失败。
+混合任务按能力交接：未知值先由 General 只读研究并写入 notes，再由 Slow 将精确值有序放入下一
+GUI 合同的文本槽位；文件/确定性核验仍交给 General。若重新启用 Jev，可在确实需要 AX 身份或
+原生能力时选择 Jev，但不改变视觉 UI 工作优先考虑 `gui` 的规则。
 
-Jev 收到的是期望状态、准确内容和可核验条件，保持足够范围完成一组相关动作；默认保留
-导航与快捷键选项，不把它降为只能执行单击的工具。general 使用当前注册模式允许的
-工具，hybrid 的命令能力也按合同需要开放。路由偏好不放宽未知写入防重放、严格窗口
+子目标必须按清晰执行角色原子化，不能把研究、文件/API 处理、Shell 核验和许多不相关 UI 修改合并为
+一个大目标。典型顺序是：General 只读研究 → `gui` 视觉导航/搜索/填表 → General 文件核验 →
+`gui` 后续视觉操作。`gui` 子目标不得包含 PDF/OCR、API、文件检查、Shell、文件创建/合并或程序化
+导出核验，也不得为“方便起见”附加 `run_command`。连续且共用一个可见完成状态的视觉动作和槽位
+输入可以合并；如果上一步结果给出混合工作流，Slow 必须先拆分，不能原样交给 `gui`。
+
+General 使用当前注册模式允许的工具，hybrid 的命令能力也按合同需要开放。路由偏好不放宽
+未知写入防重放、严格窗口
 身份、父观察核验或共享预算约束，也不增加新的阶段控制器。
 
 模型每轮必须返回一个原生 tool call；多调用响应不会执行其中任何动作，会为每个 call ID
 回放未执行说明。纯文本不会被当作代码解析。执行后回放真实的 stdout、stderr、退出码、
-超时和截断标志，并附上新的截图；历史保留真实工具结果和最近三张截图。
-GUI 坐标一律为原始截图的绝对像素，不套用父 agent 的 0–1000 坐标策略。
-PyAutoGUI 代码采用结构校验，支持直线调用和字面量参数，支持 `pyperclip.copy` 输入 Unicode，
-不支持循环、赋值或任意 Python；需要这些能力时在 hybrid 模式调用 `run_command`。
-VM 需要安装 PyAutoGUI、pyperclip 并具有活动桌面会话。
+超时和截断标志；视觉模式附上新的截图，coding 模式只保留文本工具结果。历史保留真实工具结果，
+图片按 8/3 窗口分块压缩，文本硬裁剪使用实际首个 assistant 之前的动态前缀，避免孤儿 tool call。
+`gui` 坐标默认是原始截图的绝对像素，也可配置 relative/qwen25；General 同样支持归一化投影。
+两者的 PyAutoGUI 代码都采用结构校验，支持直线调用和字面量参数，不支持循环、赋值或任意 Python。
+General hybrid 可用 `pyperclip.copy` 输入 Unicode；`gui` 仅通过受控槽位在 guest 内部粘贴 Unicode。
+VM 需要安装 PyAutoGUI，剪贴板路径另需 pyperclip（可回退 xclip），并具有活动桌面会话。
 
 命令通过 VM `/execute` 的一次 POST 投递；不进行写入重试。guest wrapper 使用进程组执行，
 命令最多 90 秒，GUI 代码最多 30 秒，同时缩短至子任务剩余时间。超时会杀死该进程组，
@@ -395,6 +497,7 @@ VM 需要安装 PyAutoGUI、pyperclip 并具有活动桌面会话。
 文件等非视觉任务需要检查这些实际命令证据，必要时另派只读核验，最终以官方评分为准。
 主 Slow 始终保留下一次模型调用和新观察来验收。
 
-`tests/test_general_subagent.py` 覆盖原生 provider 请求序列化、图片输入和真实结果配对、
-同 VM 路由、GUI/hybrid 权限、预算、输出截断、guest 进程组超时和取消。
+`tests/test_general_subagent.py` 覆盖 General 原生 provider 请求序列化、图片输入和真实结果配对、
+同 VM 路由、GUI/hybrid 权限、预算、输出截断、guest 进程组超时和取消；
+`tests/subagents/test_gui_subagent.py` 另覆盖非文本键盘白名单、文本绕过拒绝和插件合同。
 这些是本地 scripted/模拟传输测试，不包含真实模型、VM GUI 或 OSWorld 官方评分。

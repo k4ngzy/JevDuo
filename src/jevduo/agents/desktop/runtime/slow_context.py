@@ -6,7 +6,7 @@ import json
 
 from nexau.core.messages import Message, Role, TextBlock
 
-from jevduo.subagents.protocol import CycleRecord, SlowDecision, SubagentResult
+from jevduo.subagents.protocol import CycleRecord, PlanningDecision, SlowDecision, SubagentResult
 from jevduo.agentkit.orchestration.conversation import Conversation
 
 _EVENT = "jevduo_slow_event"
@@ -46,15 +46,19 @@ def _message(payload: dict, *, kind: str, ref: str | None = None) -> Message:
 class SlowContextEvents:
     """Rebuild reference indexes from durable messages without changing their prefix."""
 
-    def __init__(self, conversation: Conversation) -> None:
+    def __init__(
+        self, conversation: Conversation, *, decision_type: type[SlowDecision] = SlowDecision
+    ) -> None:
         self.conversation = conversation
+        self.decision_type = decision_type
+        self.planning = decision_type is PlanningDecision
         self.results: dict[str, tuple[dict, str]] = {}
         self.notes: dict[str, tuple[dict, str]] = {}
         self.decisions: list[SlowDecision] = []
         for message in conversation.messages:
             if message.role == Role.ASSISTANT:
                 try:
-                    self.decisions.append(SlowDecision.model_validate(_payload(message)))
+                    self.decisions.append(decision_type.model_validate(_payload(message)))
                 except (ValueError, StopIteration):
                     pass  # Rejected raw decisions remain in history, but cannot supply a reference.
             kind = message.metadata.get(_EVENT)
@@ -116,7 +120,21 @@ class SlowContextEvents:
     def append_cycle(self, cycle: CycleRecord) -> None:
         if f"cycle:{cycle.cycle_id}" in self.conversation.events:
             return
-        payload = cycle.model_dump(mode="json", exclude={"subagent_result"})
+        excluded = {"subagent_result", "attempts", "routing"} if self.planning else {"subagent_result"}
+        payload = cycle.model_dump(mode="json", exclude=excluded)
+        if self.planning:
+            payload["attempt_result_refs"] = [
+                self.result_ref(attempt.result) for attempt in cycle.attempts
+            ]
+            payload["attempt_outcomes"] = [
+                {"outcome": attempt.result.outcome, "exit_reason": attempt.result.exit_reason}
+                for attempt in cycle.attempts
+            ]
+            payload["execution_status"] = (
+                cycle.subagent_result.outcome if cycle.subagent_result is not None else (
+                    cycle.routing[-1].reason if cycle.routing else cycle.exit_reason
+                )
+            )
         payload["subagent_result_ref"] = self.result_ref(cycle.subagent_result)
         for name in ("decision", "final_verification"):
             decision = getattr(cycle, name)
@@ -174,7 +192,9 @@ class SlowContextEvents:
         return message
 
 
-def pin_slow_references(messages: list[Message]) -> None:
+def pin_slow_references(
+    messages: list[Message], *, decision_type: type[SlowDecision] = SlowDecision
+) -> None:
     """Keep live referenced values verbatim; only caller-owned metadata is changed."""
     state = next((message for message in reversed(messages) if message.metadata.get(_STATE)), None)
     if state is None:
@@ -196,9 +216,9 @@ def pin_slow_references(messages: list[Message]) -> None:
                 current_result = _payload(message)["result"]
         if message.metadata.get(_EVENT) == "cycle_finished":
             cycle = _payload(message)["history"][0]
-            if (
-                payload["previous_result_ref"] is not None
-                and cycle["subagent_result_ref"] == payload["previous_result_ref"]
+            if payload["previous_result_ref"] is not None and (
+                cycle["subagent_result_ref"] == payload["previous_result_ref"]
+                or payload["previous_result_ref"] in cycle.get("attempt_result_refs", [])
             ):
                 message.metadata["jevduo_working_memory"] = True
                 decision_ref = cycle.get("decision_ref")
@@ -212,10 +232,16 @@ def pin_slow_references(messages: list[Message]) -> None:
         if message.role != Role.ASSISTANT:
             continue
         try:
-            decision = SlowDecision.model_validate(_payload(message))
+            decision = decision_type.model_validate(_payload(message))
         except (ValueError, StopIteration):
             continue
-        if decision.contract is None or decision.contract.subgoal_id != current_result["subgoal_id"]:
+        if decision.contract is None:
+            continue
+        result_subgoal_id = current_result["subgoal_id"]
+        if not (
+            decision.contract.subgoal_id == result_subgoal_id
+            or result_subgoal_id.startswith(f"{decision.contract.subgoal_id}/attempt-")
+        ):
             continue
         if decision_ref is not None and (
             decision.observation_id != decision_ref["observation_id"]

@@ -44,11 +44,11 @@ class SubagentRegistry:
         if contract.agent_id not in self._agents:
             raise ValueError("no_subagent_available")
         agent = self._agents[contract.agent_id]
-        if not set(contract.required_capabilities) <= set(agent.spec.capabilities):
-            raise ValueError("subagent_capability_mismatch")
         if not set(agent.spec.required_tools) <= set(contract.allowed_tools):
             raise ValueError("subagent_tool_mismatch")
         agent.spec.input_model.model_validate(contract.agent_input)
+        if not set(contract.required_capabilities) <= set(agent.spec.capabilities_for(contract)):
+            raise ValueError("subagent_capability_mismatch")
         return agent
 
     def register_configured(self, config, desktop):
@@ -96,11 +96,16 @@ def model_budget(config):
     values = config.model_dump(exclude={"subagents"})
     nested = dict(config.subagents)
     for plugin, raw in plugin_configs({"orchestration": {"subagents": config.subagents}}):
+        parsed = plugin.config_model.model_validate(raw)
         if plugin.budget_key is not None:
             if plugin.budget_key in values:
                 raise ValueError(f"Duplicate model budget field: {plugin.budget_key}")
-            values[plugin.budget_key] = plugin.config_model.model_validate(raw).model_dump()
+            values[plugin.budget_key] = parsed.model_dump()
             nested.pop(plugin.name, None)
+        elif not getattr(parsed, "enabled", True):
+            nested.pop(plugin.name, None)
+        elif plugin.name in nested:
+            nested[plugin.name] = parsed.model_dump()
     if nested:
         values["subagents"] = nested
     return values

@@ -21,11 +21,11 @@ class RuntimeToolTests(unittest.IsolatedAsyncioTestCase):
         state = OrchestrationState(round_num=1, started_at=time.time())
         self.budget = RunBudget(OrchestrationConfig(max_seconds=30), state, self.journal)
 
-    def runtime(self, execute, seconds=5):
+    def runtime(self, execute, seconds=5, *, guarded_writes=(), attempt_id="a"):
         request = SubagentRequest(
             session_id="s",
             round_num=1,
-            attempt_id="a",
+            attempt_id=attempt_id,
             task="isolated test",
             contract=SubgoalContract(
                 subgoal_id="one",
@@ -37,7 +37,9 @@ class RuntimeToolTests(unittest.IsolatedAsyncioTestCase):
             ),
             observation={"observation_id": "o1"},
         )
-        runtime = ScopedRuntime(request, self.budget, AsyncMock(), execute, AsyncMock())
+        runtime = ScopedRuntime(
+            request, self.budget, AsyncMock(), execute, AsyncMock(), guarded_writes=guarded_writes
+        )
         self.addAsyncCleanup(runtime.close)
         return runtime
 
@@ -51,6 +53,8 @@ class RuntimeToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure["error_type"], error_type)
         self.assertEqual(failure["attempt_id"], "a")
         self.assertEqual(failure["tool_name"], "fixture")
+        self.assertEqual(failure["tool_call_id"], "tool-1")
+        self.assertEqual(records[-2]["tool_call_id"], "tool-1")
         self.assertGreaterEqual(failure["elapsed_seconds"], 0)
         self.assertEqual(self.budget.state.usage.tool_calls, 1)
         self.assertNotIn("private", self.journal.path.read_text())
@@ -59,9 +63,29 @@ class RuntimeToolTests(unittest.IsolatedAsyncioTestCase):
         execute = AsyncMock(side_effect=OSError("private response"))
         runtime = self.runtime(execute)
         with self.assertRaises(OSError):
-            await runtime.execute("fixture", {"value": "private input"}, sensitive=True)
+            await runtime.execute(
+                "fixture", {"value": "private input"}, sensitive=True, tool_call_id="tool-1"
+            )
         self.assert_failed("OSError")
         execute.assert_awaited_once()
+
+    async def test_guarded_write_remains_blocked_after_journal_recovery(self):
+        execute = AsyncMock(side_effect=OSError("lost receipt"))
+        runtime = self.runtime(execute, guarded_writes=("fixture",))
+        with self.assertRaises(OSError):
+            await runtime.execute("fixture", {}, tool_call_id="tool-1")
+
+        records = self.records()
+        self.assertEqual(records[-2]["state"]["pending_write"]["tool_call_id"], "tool-1")
+        self.budget.state = OrchestrationState.model_validate(records[-1]["state"])
+        reader = AsyncMock(return_value={"ok": True})
+        resumed = self.runtime(reader, attempt_id="b")
+        blocked = await resumed.execute("fixture", {}, tool_call_id="different-id")
+        self.assertEqual(blocked["error"], "delivery_verification_required")
+        self.assertEqual(blocked["delivery"], "not_sent")
+        await resumed.execute("fixture", {}, readonly=True)
+        reader.assert_awaited_once()
+        self.assertEqual(resumed.usage.tool_calls, 1)
 
     async def test_cancellation_records_failure_without_replaying_the_operation(self):
         entered = asyncio.Event()
@@ -73,7 +97,9 @@ class RuntimeToolTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         runtime = self.runtime(execute)
-        task = asyncio.create_task(runtime.execute("fixture", {"value": "private input"}, sensitive=True))
+        task = asyncio.create_task(
+            runtime.execute("fixture", {"value": "private input"}, sensitive=True, tool_call_id="tool-1")
+        )
         await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -90,17 +116,21 @@ class RuntimeToolTests(unittest.IsolatedAsyncioTestCase):
 
         runtime = self.runtime(execute, seconds=0.5)
         with self.assertRaises(TimeoutError):
-            await asyncio.wait_for(runtime.execute("fixture", {}, sensitive=True), 2)
+            await asyncio.wait_for(runtime.execute("fixture", {}, sensitive=True, tool_call_id="tool-1"), 2)
         self.assert_failed("TimeoutError")
         self.assertEqual(len(calls), 1)
 
     async def test_success_stays_redacted_and_records_its_duration(self):
         runtime = self.runtime(AsyncMock(return_value={"value": "private output"}))
-        result = await runtime.execute("fixture", {"value": "private input"}, sensitive=True)
+        result = await runtime.execute(
+            "fixture", {"value": "private input"}, sensitive=True, tool_call_id="tool-1"
+        )
         self.assertEqual(result, {"value": "private output"})
         record = self.records()[-1]
         self.assertEqual(record["event"], "tool_finished")
         self.assertEqual(record["result"], {"redacted": True, "delivery": None, "unsafe_to_replay": False})
         self.assertEqual(record["tool_name"], "fixture")
+        self.assertEqual(record["tool_call_id"], "tool-1")
+        self.assertEqual(self.records()[-2]["tool_call_id"], "tool-1")
         self.assertGreaterEqual(record["elapsed_seconds"], 0)
         self.assertNotIn("private", self.journal.path.read_text())

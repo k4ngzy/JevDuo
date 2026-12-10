@@ -128,7 +128,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("subagents", config.model_budget())
         self.assertEqual(config.subagent_config("general"), {})
         self.assertEqual(config.model_budget()["general"], {"enabled": False, "mode": "hybrid"})
-        for name in ("general", "gui_jev"):
+        for name in ("general", "gui", "gui_jev"):
             configured = OrchestrationConfig.model_validate({"subagents": {name: {"enabled": True}}})
             serialized = configured.model_dump(mode="json")
             self.assertNotIn(name, serialized)
@@ -136,7 +136,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(restored.subagent_config(name), {"enabled": True})
         from jevduo.subagents.registry import plugin_configs
 
-        for name in ("general", "gui_jev"):
+        for name in ("general", "gui", "gui_jev"):
             for nested in ({}, {name: {}}):
                 with self.subTest(name=name, nested=nested):
                     with self.assertRaisesRegex(ValueError, "Extra inputs"):

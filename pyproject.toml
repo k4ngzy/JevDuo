@@ -30,7 +30,7 @@ native = ["pyautogui>=0.9.54", "mss>=9.0.1", "pywinctl>=0.4.1"]
 
 [tool.setuptools.package-data]
 "jevduo.reporting" = ["*.html"]
-"jevduo.execution" = ["model_registry.json", "desktop_example.json"]
+"jevduo.execution" = ["model_registry.json", "desktop_example.json", "gui_distillation_example.json"]
 
 "jevduo.resources.config" = ["*.yaml"]
 "jevduo.resources" = ["licenses/*"]
@@ -47,6 +47,7 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.ruff.lint.per-file-ignores]
 # Migrated prompt and evidence literals retain their original text.
 "src/jevduo/subagents/general/subagent.py" = ["E501"]
+"src/jevduo/subagents/gui/subagent.py" = ["E501"]
 "src/jevduo/subagents/gui_jev/applications.py" = ["E501"]
 "src/jevduo/subagents/gui_jev/jev_desktop/actions.py" = ["E501"]
 "src/jevduo/subagents/gui_jev/jev_desktop/goal_scope.py" = ["E501"]

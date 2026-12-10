@@ -412,6 +412,56 @@ class JevDuoExportTest(unittest.TestCase):
         self.assertEqual(t["failed_tool_count"], 1)
         self.assertEqual(t["unmatched_start_count"], 0)
 
+    def test_same_name_calls_pair_by_tool_call_id_even_when_overlapped(self):
+        first_start = self.start("a1", "x", {"n": 1})
+        first_start["tool_call_id"] = "call-1"
+        second_start = self.start("a1", "x", {"n": 2})
+        second_start["tool_call_id"] = "call-2"
+        second_finish = self.finish("a1", "x", "second")
+        second_finish["tool_call_id"] = "call-2"
+        first_finish = self.finish("a1", "x", "first")
+        first_finish["tool_call_id"] = "call-1"
+        self.rows(
+            self.trace,
+            [self.dispatch("c1", "a1"), first_start, second_start, second_finish, first_finish],
+        )
+
+        actions = self.load()["tasks"][0]["entries"][0]["attempts"][0]["actions"]
+
+        self.assertEqual([action["result"] for action in actions], ["first", "second"])
+        self.assertEqual([action["tool_call_id"] for action in actions], ["call-1", "call-2"])
+        self.assertTrue(all(action["status"] == "finished" for action in actions))
+
+    def test_id_bearing_events_never_cross_pair_with_legacy_events(self):
+        legacy_start = self.start("a1", "x", {"legacy": True})
+        identified_finish = self.finish("a1", "x", "must-not-cross-pair")
+        identified_finish["tool_call_id"] = "new-call"
+        self.rows(self.trace, [self.dispatch("c1", "a1"), legacy_start, identified_finish])
+
+        actions = self.load()["tasks"][0]["entries"][0]["attempts"][0]["actions"]
+
+        self.assertEqual(actions[0]["status"], "start_without_matched_result")
+        self.assertIsNone(actions[0]["result"])
+        self.assertEqual(actions[1]["status"], "result_without_matched_start")
+        self.assertEqual(actions[1]["tool_call_id"], "new-call")
+
+    def test_duplicate_tool_call_id_is_not_reused_for_a_later_result(self):
+        rows = [self.dispatch("c1", "a1")]
+        for value in ("first", "duplicate"):
+            start = self.start("a1", "x", {"value": value})
+            start["tool_call_id"] = "same-call"
+            finish = self.finish("a1", "x", value)
+            finish["tool_call_id"] = "same-call"
+            rows.extend([start, finish])
+        self.rows(self.trace, rows)
+
+        task = self.load()["tasks"][0]
+        actions = task["entries"][0]["attempts"][0]["actions"]
+
+        self.assertEqual(actions[-1]["status"], "result_without_matched_start")
+        warnings = task["entries"][0]["attempts"][0]["warnings"]
+        self.assertTrue(any("重复 tool_call_id" in warning for warning in warnings))
+
     def model_record(self, aid, observations):
         return {
             "agent_path": "subagents/general/" + aid,

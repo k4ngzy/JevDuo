@@ -16,7 +16,16 @@ from jevduo.agentkernel.context.strategies import ContextBudgetExceededError
 from jevduo.core.config_base import OrchestrationConfig
 from jevduo.core.json_types import JsonObject
 
-from jevduo.subagents.protocol import OrchestrationState, SubagentRequest, SubgoalBudget, Usage
+from jevduo.subagents.protocol import (
+    CoordinateProjection,
+    OrchestrationState,
+    PendingWrite,
+    SubagentRequest,
+    SubgoalBudget,
+    Usage,
+)
+
+from .recovery import KNOWN_DELIVERIES, delivery_receipt
 
 
 class BudgetExceeded(ContextBudgetExceededError):
@@ -101,6 +110,7 @@ class ScopedRuntime:
         | None = None,
         trajectory=None,
         model_usage=None,
+        guarded_writes: tuple[str, ...] = (),
     ) -> None:
         self.request, self.budget = request, budget
         self._observe, self._execute, self._infer = observe, execute, infer
@@ -108,6 +118,7 @@ class ScopedRuntime:
         self._infer_tools = infer_tools
         self.trajectory = trajectory
         self.model_usage = model_usage
+        self.guarded_writes = guarded_writes
         self.reserve_model_calls = reserve_model_calls
         self.usage = Usage()
         self.last_observation: JsonObject = {}
@@ -190,44 +201,74 @@ class ScopedRuntime:
                 return await self._observe()
 
     async def execute(
-        self, tool_name: str, arguments: JsonObject, *, sensitive: bool = False, readonly: bool = False
+        self,
+        tool_name: str,
+        arguments: JsonObject,
+        *,
+        sensitive: bool = False,
+        readonly: bool = False,
+        tool_call_id: str | None = None,
+        coordinate_projection: CoordinateProjection | None = None,
     ) -> JsonObject:
         async with self._operation():
             if tool_name not in self.request.contract.allowed_tools:
                 raise ValueError("tool_not_allowed")
+            state = self.budget.state
+            guarded = tool_name in self.guarded_writes
+            if state.pending_write is not None and (guarded or not readonly):
+                return {"ok": False, "delivery": "not_sent", "error": "delivery_verification_required"}
+            if guarded and (not tool_call_id or readonly):
+                raise ValueError("guarded_write_requires_tool_call_id_and_write_access")
             self.budget.charge("tool_calls", self.usage, self.request.contract.budget.max_tool_calls)
+            self._check()
+            if guarded:
+                state.pending_write = PendingWrite(
+                    attempt_id=self.request.attempt_id, tool_call_id=tool_call_id, tool_name=tool_name
+                )
             self.budget.journal.write(
                 "tool_started",
-                self.budget.state,
+                state,
                 attempt_id=self.request.attempt_id,
                 tool_name=tool_name,
+                tool_call_id=tool_call_id,
                 readonly=readonly,
                 arguments={"redacted": True} if sensitive else arguments,
+                **(
+                    {"coordinate_projection": coordinate_projection.model_dump(mode="json")}
+                    if coordinate_projection is not None else {}
+                ),
             )
             started = time.monotonic()
+            dispatch_started = False
             try:
                 self._check()
                 async with asyncio.timeout(self.remaining_budget().max_seconds):
+                    dispatch_started = True
                     result = await self._execute(tool_name, arguments)
             except BaseException as error:
+                if guarded and not dispatch_started:
+                    state.pending_write = None
                 self.budget.journal.write(
                     "tool_failed",
                     self.budget.state,
                     attempt_id=self.request.attempt_id,
                     tool_name=tool_name,
+                    tool_call_id=tool_call_id,
                     error_type=type(error).__name__,
                     elapsed_seconds=round(time.monotonic() - started, 3),
                 )
                 raise
-            from .recovery import delivery_receipt
-
+            receipt = delivery_receipt(result)
+            if guarded and receipt["delivery"] in KNOWN_DELIVERIES and not receipt["unsafe_to_replay"]:
+                state.pending_write = None
             self.budget.journal.write(
                 "tool_finished",
                 self.budget.state,
                 attempt_id=self.request.attempt_id,
                 tool_name=tool_name,
+                tool_call_id=tool_call_id,
                 elapsed_seconds=round(time.monotonic() - started, 3),
-                result={"redacted": True, **delivery_receipt(result)} if sensitive else result,
+                result={"redacted": True, **receipt} if sensitive else result,
             )
             return result
 

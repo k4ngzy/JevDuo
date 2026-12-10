@@ -38,7 +38,8 @@ src/jevduo/
 ├── subagents/          # 顶层独立 Subagent 插件体系（互不 import）
 │   ├── protocol.py     # SubagentSpec、BaseSubagent、BaseSubagentPlugin
 │   ├── registry.py     # 插件注册、配置解析、冲突检测与 role 过滤
-│   ├── helpers.py      # 公共无状态辅助（图文观察消息构造等）
+│   ├── helpers.py      # 公共无状态辅助（图文观察、受限 GUI DSL、历史/坐标投影）
+│   ├── gui/            # 无 Shell，支持像素操作和受控文本槽位的截图子代理
 │   ├── gui_jev/        # 原生 AX 执行器（内含 jev_desktop）
 │   ├── general/        # 视觉截图 + PyAutoGUI / Shell 补位执行器
 │   └── user/           # 环境层 UDS ask_user 的轻量客户端子代理

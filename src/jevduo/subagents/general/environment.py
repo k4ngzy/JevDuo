@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 import textwrap
@@ -15,7 +14,9 @@ from pydantic import Field, StrictInt, model_validator
 from jevduo.core.config import DesktopPolicyConfig
 from jevduo.execution.tool_api import delivery_error_details, descriptor
 from jevduo.execution.tool_api import execute as execute_tool
-from jevduo.subagents.protocol import ContractModel
+from jevduo.subagents.helpers import GUI_METHODS as GUI_METHODS
+from jevduo.subagents.helpers import validate_gui_code
+from jevduo.subagents.protocol import ContractModel, Wait
 
 
 class GuiCode(ContractModel):
@@ -32,10 +33,6 @@ class ShellCommand(ContractModel):
         if not PurePosixPath(self.cwd).is_absolute():
             raise ValueError("cwd must be an absolute path inside the task VM")
         return self
-
-
-class Wait(ContractModel):
-    seconds: StrictInt = Field(default=1, ge=1, le=60)
 
 
 class Finish(ContractModel):
@@ -67,63 +64,6 @@ TOOL_MODELS = {
     ),
 }
 
-GUI_METHODS = frozenset(
-    {
-        "click",
-        "doubleClick",
-        "tripleClick",
-        "rightClick",
-        "middleClick",
-        "moveTo",
-        "moveRel",
-        "dragTo",
-        "dragRel",
-        "mouseDown",
-        "mouseUp",
-        "scroll",
-        "hscroll",
-        "vscroll",
-        "write",
-        "typewrite",
-        "press",
-        "hotkey",
-        "keyDown",
-        "keyUp",
-        "sleep",
-    }
-)
-
-
-def validate_gui_code(code: str) -> None:
-    """Structural language restriction, not a guess about task authorization."""
-    tree = ast.parse(code)
-    if not tree.body:
-        raise ValueError("Empty GUI code")
-    for statement in tree.body:
-        if isinstance(statement, ast.Import) and all(
-            alias.name in {"pyautogui", "pyperclip", "time"} and alias.asname is None
-            for alias in statement.names
-        ):
-            continue
-        if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
-            raise ValueError("Use only straight-line GUI calls with literal arguments")
-        call = statement.value
-        function = call.func
-        if not isinstance(function, ast.Attribute) or not isinstance(function.value, ast.Name):
-            raise ValueError("Use pyautogui methods, pyperclip.copy or time.sleep")
-        module, method = function.value.id, function.attr
-        allowed = (
-            (module == "pyautogui" and method in GUI_METHODS)
-            or (module == "pyperclip" and method == "copy")
-            or (module == "time" and method == "sleep")
-        )
-        if not allowed or any(keyword.arg is None for keyword in call.keywords):
-            raise ValueError("Unsupported GUI operation")
-        for argument in [*call.args, *(keyword.value for keyword in call.keywords)]:
-            ast.literal_eval(argument)
-    compile(tree, "<general-gui>", "exec")
-
-
 # The guest HTTP /execute handler itself has a 120s timeout. Kill the child
 # process group first and finish the wrapper well before that outer deadline.
 # Temporary files bound returned output without buffering unbounded child output.
@@ -152,30 +92,52 @@ _WRAPPER = textwrap.dedent("""\
 """)
 
 
+# Removing these from the child environment blocks every implicit X11 and
+# Wayland client (xdotool, wmctrl, scrot, pyautogui) without inspecting command
+# text, and leaves file, OCR and computation commands untouched. Applied as an
+# argv prefix so the guest wrapper itself, and therefore replayed deliveries,
+# stay byte-identical when the guard is off.
+DISPLAY_VARIABLES = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY")
+
+
 class GeneralEnvironment:
-    def __init__(self, desktop: DesktopPolicyConfig, *, mode: str = "hybrid"):
+    def __init__(
+        self,
+        desktop: DesktopPolicyConfig,
+        *,
+        mode: str = "hybrid",
+        forbid_desktop_control: bool = False,
+    ):
         if desktop.backend != "osworld":
             raise ValueError("general currently requires desktop.backend=osworld")
+        if forbid_desktop_control and mode != "coding":
+            raise ValueError("forbid_desktop_control requires mode=coding")
         self.endpoint = f"http://{desktop.osworld.vm_ip}:{desktop.osworld.server_port}/execute"
         self.mode = mode
+        self.forbid_desktop_control = forbid_desktop_control
 
     async def execute(self, name: str, arguments: dict, *, max_seconds: float = 100) -> dict:
         if name == "wait_for_state":
             await asyncio.sleep(Wait.model_validate(arguments).seconds)
             return {"ok": True, "waited": True}
         if name == "execute_pyautogui_code":
+            if self.mode == "coding":
+                raise ValueError("execute_pyautogui_code is unavailable in coding mode")
             code = GuiCode.model_validate(arguments).code
             validate_gui_code(code)
             argv = ["python3", "-c", "import pyautogui, pyperclip, time\n" + code]
             cwd, timeout = "/home/user", 30
         elif name == "run_command":
-            if self.mode != "hybrid":
+            if self.mode not in {"hybrid", "coding"}:
                 raise ValueError("run_command is unavailable in GUI mode")
             command = ShellCommand.model_validate(arguments)
             argv = ["bash", "-lc", command.command]
             cwd, timeout = command.cwd, command.timeout
         else:
             raise ValueError("unknown_general_tool")
+        if self.forbid_desktop_control:
+            unset = [token for name in DISPLAY_VARIABLES for token in ("-u", name)]
+            argv = ["env", *unset, *argv]
         if max_seconds <= 1:
             raise ValueError("Insufficient time to execute and collect a guest result")
         timeout = min(timeout, max_seconds - 1)

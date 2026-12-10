@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/f48203cb-eb2b-496e-8020-83c1ffbf7838
 
 | 仓库 | 目录 | 职责 |
 |---|---|---|
-| **JevDuo（本仓）** | `.` | Python 3.12 Harness（`jevduo`）：编排内核、Subagents（`gui_jev` / `general` / `user`）、`jevduo run` / `preflight` 与单 session 导出 |
+| **JevDuo（本仓）** | `.` | Python 3.12 Harness（`jevduo`）：编排内核、Subagents（`gui` / `gui_jev` / `general` / `user`）、`jevduo run` / `preflight` 与单 session 导出 |
 | **JevDuo-infra** | `../JevDuo-infra` | 评测与调度底座：`packages/cua-contracts`（唯一协议 Schema）、`packages/osworld21-env`（OSWorld 2.1 单题环境与官方评分）、`packages/rjob-runner`（通用 rjob 调度）、`packages/harness-adapters`（Codex / kimi-cli 适配器）与 `integrations/safactory` |
 | **Agent-Desktop** | `../agent-desktop` | Rust 客体桌面 CLI 与 Linux clipboard helper 发布包 |
 
@@ -61,15 +61,32 @@ bash scripts/setup_env.sh
 
 `INSTANCE_ID` 必须标识当前桌面实例，VM reset 后需更换；模型凭据通过环境变量或 `0600` 凭据文件提供。
 
+采集像素 GUI 教师轨迹时，使用独立、自包含的实验配置，不改变上述基线：
+
+```bash
+.venv/bin/python scripts/run_existing_desktop.py \
+  --config src/jevduo/execution/gui_distillation_example.json \
+  --endpoint http://VM_HOST:5000 \
+  --desktop-instance-id INSTANCE_ID \
+  --query '采集一条有界 GUI 子任务' \
+  --output runs/gui-distillation-smoke-001 \
+  --cycles 20 --seconds 10800
+```
+
+该配置固定 `k3.1-pro-high` 教师、`jev-latest` Router、原子 `gui` 和纯 `general: coding`。
+Router 凭据仍需 `TYPESAFE_API_KEY`；远程 HTTP Router 按文档显式允许。直接运行只做配置/冒烟验证，
+不负责 VM reset 或官方评分，不能据此直接生成已准入 SFT 数据。正式采集必须来自带官方评分的
+episode，再按 [轨迹导出文档](docs/JEV_TRAJECTORIES.md) 执行蒸馏过滤。
+
 ## 许可证
 
 本项目采用 [Apache License 2.0](LICENSE)，项目声明见 [NOTICE](NOTICE)。第三方组件及依赖的说明见 [第三方声明](src/jevduo/resources/licenses/THIRD_PARTY_NOTICES.md)。
 
 ## 扩展 Subagent
 
-所有 Subagent 独立位于 `src/jevduo/subagents/`（`gui_jev/`、`general/`、`user/`），通过 `BaseSubagent` + `BaseSubagentPlugin` 接入，编排主循环与 `execution/` 派发路径无需插件特判。新增插件的 4 步路线见 [src/jevduo/subagents/README.md](src/jevduo/subagents/README.md)，轨迹通过 [open_trajectory 通用格式](docs/SUBAGENT_TRAJECTORIES.md)进入公开视图。
+所有 Subagent 独立位于 `src/jevduo/subagents/`（`gui/`、`gui_jev/`、`general/`、`user/`），通过 `BaseSubagent` + `BaseSubagentPlugin` 接入，编排主循环与 `execution/` 派发路径无需插件特判。新增插件的 4 步路线见 [src/jevduo/subagents/README.md](src/jevduo/subagents/README.md)，轨迹通过 [open_trajectory 通用格式](docs/SUBAGENT_TRAJECTORIES.md)进入公开视图。
 
-插件配置只接受 `orchestration.subagents.<name>`。旧顶层 `orchestration.gui_jev` / `orchestration.general` 已移除，需将整段配置移到 `subagents` 下；旧输入会报错。旧配置快照和中断会话不自动改写，迁移配置后请创建新 session。
+插件配置只接受 `orchestration.subagents.<name>`。旧顶层 `orchestration.gui` / `orchestration.gui_jev` / `orchestration.general` 已移除，需将整段配置移到 `subagents` 下；旧输入会报错。旧配置快照和中断会话不自动改写，迁移配置后请创建新 session。
 
 ## 本地测试
 

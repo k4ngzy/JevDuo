@@ -1,53 +1,12 @@
-"""Outcome-only context for the planning and acceptance model."""
+"""Fixed prompt and initial metadata for outcome-only Slow planning."""
 
 import json
 
-from nexau.core.messages import ImageBlock, Message, Role, TextBlock
-
 from jevduo.subagents.protocol import PlanningDecision
-from jevduo.agentkit.orchestration.routing import result_evidence
 
 
-def planning_messages(ports, context, *, final_cycle=None):
-    cycles = ports.cycle_history(context.cursor.round_num)
-    if final_cycle is not None:
-        cycles.append(final_cycle)
-    history = []
-    for cycle in cycles:
-        contract = cycle.decision.contract if cycle.decision else None
-        history.append(
-            {
-                "goal": contract.goal if contract else None,
-                "success_criteria": contract.success_criteria if contract else [],
-                "results": [result_evidence(attempt.result) for attempt in cycle.attempts]
-                or [result_evidence(cycle.subagent_result)],
-                "execution_status": cycle.subagent_result.outcome
-                if cycle.subagent_result
-                else cycle.exit_reason,
-            }
-        )
-    config = ports.budget.config
-    payload = {
-        "task": context.query,
-        "observation": ports.observation_ref(),
-        "history": history,
-        "notes": ports.memory.active_entries(context.cursor.round_num),
-        "previous_result": result_evidence(ports.state.previous_result),
-        "can_ask_user": ports.clarification_spec() is not None,
-        "usage": ports.state.usage.model_dump(),
-        "seconds_left": ports.budget.seconds_left(),
-        "budget": {
-            key: getattr(config, key)
-            for key in (
-                "max_cycles",
-                "max_model_calls",
-                "max_tool_calls",
-                "min_subagent_steps",
-                "subagent_steps_per_cycle",
-            )
-        },
-    }
-    system = (
+def planning_system() -> str:
+    return (
         "You are the task planner and acceptance reviewer. Verify progress against the original user task "
         "using the CURRENT observation and actual execution evidence. Then finish or define one bounded, "
         "visibly verifiable next goal. Specify the desired outcome, success criteria, task constraints and budget. "
@@ -55,7 +14,15 @@ def planning_messages(ports, context, *, final_cycle=None):
         "Choose one cohesive state transition. Separate resolving unknown facts from applying established facts; "
         "avoid combining document research, reasoning and many unrelated UI changes into one goal. "
         "Carry verified facts and exact values forward in notes or the goal so execution can use them directly. "
-        "Use application only when the task requires a particular application; provide exact text when known. "
+        "For every known value that must be entered, searched or selected as exact UI text, put the complete "
+        "string in contract.text in intended use order, including values for forms, searches and paths. "
+        "The visual executor can select these controlled text slots without inventing or altering their contents. "
+        "In contract.required_capabilities, require coordinate_actions for screenshot-based desktop interaction, "
+        "and include slot_text_input when the desktop goal requires exact text entry. For work requiring native "
+        "accessibility require native_gui; for command, file or data work require shell or filesystem as needed. "
+        "If a value is unknown, first define a separate read-only coding/research goal and carry the verified "
+        "value through notes into the next UI goal. Do not ask an executor to invent missing exact text. "
+        "Use application only when the task requires a particular application. "
         "If can_ask_user is true and essential information only the user can supply is missing, set user_question "
         "to one exact question in a separate goal. The resulting answer is evidence for the next goal. "
         "Do not repeat a question already answered or request a question when can_ask_user is false. "
@@ -69,13 +36,21 @@ def planning_messages(ports, context, *, final_cycle=None):
         "Reserve time for final verification. Return ONLY JSON matching this schema and echo observation_id: "
         + json.dumps(PlanningDecision.model_json_schema())
     )
-    if final_cycle is not None:
-        system += (
-            " This is terminal verification of the final execution cycle. Inspect the fresh observation and "
-            "previous result. Return SUCCESS or FAIL with current evidence. No further subgoal can be dispatched."
-        )
-    user = Message(role=Role.USER, content=[TextBlock(text=json.dumps(payload, ensure_ascii=False))])
-    image = ports.observation.snapshot.clean_screenshot_url
-    if image:
-        user.content.append(ImageBlock(url=image))
-    return [Message(role=Role.SYSTEM, content=[TextBlock(text=system)]), user]
+
+
+def planning_initial(ports, context) -> dict:
+    config = ports.budget.config
+    return {
+        "task": context.query,
+        "can_ask_user": ports.clarification_spec() is not None,
+        "budget": {
+            key: getattr(config, key)
+            for key in (
+                "max_cycles",
+                "max_model_calls",
+                "max_tool_calls",
+                "min_subagent_steps",
+                "subagent_steps_per_cycle",
+            )
+        },
+    }

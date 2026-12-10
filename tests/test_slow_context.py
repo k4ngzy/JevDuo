@@ -26,7 +26,13 @@ from jevduo.agentkernel.context.domain.models import (
 from jevduo.agentkit.orchestration.conversation import Conversation, event_message
 from jevduo.agents.desktop.runtime.slow_context import SlowContextEvents, pin_slow_references
 from jevduo.core.config import JevDuoAppConfig
-from jevduo.subagents.protocol import CycleRecord, SlowDecision, SubagentResult
+from jevduo.subagents.protocol import (
+    CycleRecord,
+    PlanningDecision,
+    SlowDecision,
+    SubagentResult,
+    SubgoalAttempt,
+)
 
 
 def payload(message):
@@ -201,6 +207,103 @@ class SlowContextTest(unittest.TestCase):
             if m.metadata.get("jevduo_slow_event") == "cycle_finished"
         )
         self.assertEqual(latest["decision"], self.proposed.model_dump(mode="json"))
+
+    def test_planning_cycles_use_result_refs_and_pin_the_base_decision(self):
+        conversation = Conversation()
+        conversation.extend(
+            [
+                Message(role=Role.SYSTEM, content=[TextBlock(text="Fixed planning policy")]),
+                event_message({"task": "Fill exact values"}),
+            ],
+            event_id="initial",
+        )
+        planned = PlanningDecision.model_validate(
+            {
+                "action": "CONTINUE",
+                "summary": "Fill the form",
+                "verification": "Both values are visible",
+                "observation_id": "before",
+                "contract": {
+                    "subgoal_id": "goal",
+                    "goal": "Fill the form",
+                    "success_criteria": ["Both values are visible"],
+                    "budget": {"max_model_calls": 10, "max_tool_calls": 10, "max_seconds": 60},
+                    "application": "Editor",
+                    "text": ["中文\nexact", "second"],
+                },
+            }
+        )
+        conversation.append(
+            Message(role=Role.ASSISTANT, content=[TextBlock(text=planned.model_dump_json())])
+        )
+        assigned = planned.model_copy(deep=True)
+        assigned.contract.budget.max_model_calls = 50
+        attempts = []
+        for index, outcome in enumerate(("yielded", "achieved"), start=1):
+            contract = decision().contract.model_copy(deep=True)
+            contract.subgoal_id = f"goal/attempt-{index}"
+            child = result().model_copy(
+                update={
+                    "subgoal_id": contract.subgoal_id,
+                    "attempt_id": f"attempt-{index}",
+                    "outcome": outcome,
+                    "exit_reason": "handoff",
+                }
+            )
+            attempts.append(SubgoalAttempt(contract=contract, result=child))
+        events = SlowContextEvents(conversation, decision_type=PlanningDecision)
+        events.append_cycle(
+            CycleRecord(
+                cycle_id="planning-cycle",
+                decision=assigned,
+                subagent_result=attempts[-1].result,
+                attempts=attempts,
+            )
+        )
+
+        cycle_message = next(
+            message
+            for message in conversation.messages
+            if message.metadata.get("jevduo_slow_event") == "cycle_finished"
+        )
+        cycle = payload(cycle_message)["history"][0]
+        self.assertNotIn("attempts", cycle)
+        self.assertNotIn("routing", cycle)
+        self.assertNotIn("decision", cycle)
+        self.assertEqual(cycle["decision_ref"]["subgoal_id"], "goal")
+        self.assertEqual(
+            cycle["decision_ref"]["contract_budget_override"]["max_model_calls"], 50
+        )
+        self.assertEqual(len(cycle["attempt_result_refs"]), 2)
+        self.assertEqual(cycle["subagent_result_ref"], cycle["attempt_result_refs"][-1])
+        self.assertEqual(cycle["execution_status"], "achieved")
+        self.assertNotIn("agent_id", json.dumps(cycle))
+
+        state = events.current_state(
+            {"event": "current_state", "observation": {"observation_id": "after"}},
+            result=attempts[-1].result,
+            notes=[],
+        )
+        conversation.append(state)
+        messages = conversation.snapshot()
+        pin_slow_references(messages, decision_type=PlanningDecision)
+        pinned_decision = next(
+            message
+            for message in messages
+            if message.role == Role.ASSISTANT and message.metadata.get("jevduo_working_memory")
+        )
+        self.assertEqual(payload(pinned_decision)["contract"]["text"], ["中文\nexact", "second"])
+        before = len(conversation.snapshot())
+        restarted = SlowContextEvents(conversation, decision_type=PlanningDecision)
+        restarted.append_cycle(
+            CycleRecord(
+                cycle_id="planning-cycle",
+                decision=assigned,
+                subagent_result=attempts[-1].result,
+                attempts=attempts,
+            )
+        )
+        self.assertEqual(len(conversation.snapshot()), before)
 
     def test_live_references_and_exact_assignment_survive_hard_trim(self):
         # Enough disposable old context that a hard guard must remove history.

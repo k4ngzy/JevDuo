@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import json
 
+KNOWN_DELIVERIES = frozenset({
+    "not_delivered", "not_sent", "not_dispatched", "delivered_verified", "confirmed", "not_applicable",
+})
+
 
 def delivery_receipt(result: dict) -> dict:
     """Keep public delivery metadata even when the payload contains private text."""
@@ -36,8 +40,7 @@ def interrupted_delivery(records, attempt_id: str) -> dict:
             if active is not None:
                 result = record.get("result") or {}
                 receipt = delivery_receipt(result if isinstance(result, dict) else {})
-                confirmed = receipt["delivery"] in {"not_delivered", "not_sent", "not_dispatched",
-                                                      "delivered_verified", "confirmed", "not_applicable"}
+                confirmed = receipt["delivery"] in KNOWN_DELIVERIES
                 if (not confirmed or receipt["unsafe_to_replay"]) and not (
                     event == "tool_failed" and record.get("error_type") == "BudgetExceeded"
                 ):

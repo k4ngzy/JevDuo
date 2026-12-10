@@ -36,7 +36,7 @@ class ReplayServer:
     def __init__(self, agent="general", fault=None):
         self.agent, self.fault = agent, fault
         self.requests, self.errors = [], []
-        self.slow_calls = self.general_calls = self.writes = self.model_disconnects = 0
+        self.slow_calls = self.general_calls = self.gui_calls = self.writes = self.model_disconnects = 0
         self.actor_pid = None
         self.write_started = threading.Event()
         self.release_write = threading.Event()
@@ -137,17 +137,27 @@ class ReplayServer:
                     }
                 return self.chat(json.dumps({"answers": answers}))
             if body.get("tools"):
-                self.general_calls += 1
-                name, arguments = (
-                    ("run_command", {"command": "printf replay"})
-                    if self.general_calls == 1
-                    else ("finish_task", {"status": "success", "answer": "verified"})
-                )
+                if self.agent == "gui":
+                    self.gui_calls += 1
+                    calls = self.gui_calls
+                    name, arguments = (
+                        ("execute_pyautogui_code", {"code": "pyautogui.click(1, 1)"})
+                        if calls == 1
+                        else ("finish_task", {"status": "success", "answer": "verified"})
+                    )
+                else:
+                    self.general_calls += 1
+                    calls = self.general_calls
+                    name, arguments = (
+                        ("run_command", {"command": "printf replay"})
+                        if calls == 1
+                        else ("finish_task", {"status": "success", "answer": "verified"})
+                    )
                 return self.chat(
                     None,
                     [
                         {
-                            "id": f"general-{self.general_calls}",
+                            "id": f"{self.agent}-{calls}",
                             "type": "function",
                             "function": {"name": name, "arguments": json.dumps(arguments)},
                         }
@@ -170,10 +180,16 @@ class ReplayServer:
                     contract={
                         "subgoal_id": self.next_subgoal_id,
                         "agent_id": self.agent,
-                        "goal": "Fill Body",
-                        "success_criteria": ["Body holds replay text"],
+                        "goal": "Click the replay button" if self.agent == "gui" else "Fill Body",
+                        "success_criteria": (
+                            ["Replay button was clicked"]
+                            if self.agent == "gui"
+                            else ["Body holds replay text"]
+                        ),
                         "allowed_tools": ["agent_desktop"]
                         if self.agent == "gui_jev"
+                        else ["execute_pyautogui_code"]
+                        if self.agent == "gui"
                         else ["execute_pyautogui_code", "run_command"],
                         "budget": {"max_model_calls": 10, "max_tool_calls": 80, "max_seconds": 40},
                         "agent_input": {"window_id": "w1", "text": ["replay text"]}

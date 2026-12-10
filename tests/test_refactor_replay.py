@@ -56,6 +56,11 @@ class RefactorReplayTest(unittest.TestCase):
         )
         if server.fault == "model_timeout":
             jev["decision"]["timeout_seconds"] = 0.05
+        if server.agent == "gui_jev":
+            # Preserve Jev compatibility coverage independently of the new GUI-first baseline.
+            orchestration["subagents"]["gui"]["enabled"] = False
+            orchestration["fast_router"]["preferred_agent"] = "gui_jev"
+            jev["enabled"] = True
         model = {
             "model": "replay-slow",
             "base_url": server.url + "/v1",
@@ -70,11 +75,12 @@ class RefactorReplayTest(unittest.TestCase):
 
     def run_case(self, root, server, *, nullable_budget=False):
         harness, model = self.configuration(server)
+        query = "Click the replay button" if server.agent == "gui" else "Fill Body with replay text"
         request_path = write_request(
             root,
             model=model,
             harness=harness,
-            query="Fill Body with replay text",
+            query=query,
             session_id="replay-session",
             log_dir=root / "agent",
             endpoint=server.url,
@@ -89,7 +95,7 @@ class RefactorReplayTest(unittest.TestCase):
             )
             request_path.write_text(json.dumps(request))
         info = launch.run_agent(
-            query="Fill Body with replay text",
+            query=query,
             session_id="replay-session",
             app_config=request_path,
             request_path=request_path,
@@ -127,7 +133,7 @@ class RefactorReplayTest(unittest.TestCase):
         path = ROOT / "tests/replay/golden" / (name + ".json")
         if os.environ.get("JEVDUO_REPLAY_RECORD") == "1":
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("x", encoding="utf-8") as stream:
+            with path.open("w", encoding="utf-8") as stream:
                 json.dump(transcript, stream, ensure_ascii=False, indent=2)
                 stream.write("\n")
         else:
@@ -153,6 +159,14 @@ class RefactorReplayTest(unittest.TestCase):
             self.assertEqual(server.writes, 1)
             self.assertEqual(server.general_calls, 2)
             self.assert_transcript("general", root, server)
+
+    def test_gui_http_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp, ReplayServer("gui") as server:
+            info = self.run_case(Path(tmp), server)
+            self.assertEqual(info["stop_reason"], "completed", info)
+            self.assertEqual(server.writes, 1)
+            self.assertEqual(server.gui_calls, 2)
+            self.assert_transcript("gui", Path(tmp), server)
 
     def test_gui_jev_http_baseline(self):
         with tempfile.TemporaryDirectory() as tmp, ReplayServer("gui_jev") as server:

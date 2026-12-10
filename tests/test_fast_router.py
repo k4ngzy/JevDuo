@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from nexau.core.serializers.openai_chat import serialize_ump_to_openai_chat_payload
 from pydantic import ValidationError
 
 from jevduo.agentkit.orchestration.decisions import DecisionClient
@@ -167,6 +168,15 @@ def signals(scores=(0.95, 0.9), progress="unknown"):
     }
 
 
+def fixtures_coding():
+    return SubagentSpec(
+        "general",
+        "Coding only",
+        capabilities=("shell", "filesystem", "coding"),
+        required_tools=("run_command",),
+    )
+
+
 def test_gui_preference_requires_comparable_capability():
     specs = [SubagentSpec("gui_jev", "GUI"), SubagentSpec("general", "General")]
     config = FastRouterConfig()
@@ -182,6 +192,72 @@ def test_uncalibrated_scores_use_available_general_fallback():
     assert decision.reason == "general_fallback_for_uncertainty"
     config.fallback_agent = None
     assert choose(signals((0.6, 0.67)), specs, [], "o", config).action == "return_to_slow"
+
+
+def test_coding_only_general_is_never_a_blind_visual_fallback():
+    coding = SubagentSpec(
+        "general",
+        "Coding only",
+        capabilities=("shell", "filesystem", "coding"),
+        required_tools=("run_command",),
+    )
+    decision = choose(signals((0.1,)), [coding], [], "o", FastRouterConfig())
+    assert decision.action == "return_to_slow"
+    visual = SubagentSpec("general", "Hybrid", capabilities=("screenshot_gui",))
+    assert choose(signals((0.1,)), [visual], [], "o", FastRouterConfig()).agent_id == "general"
+
+
+@pytest.mark.parametrize(
+    "scores,expected",
+    [
+        ((0.68, 0.04), "gui"),  # UI-only subgoal, blind-rated visual candidate
+        ((0.69, 0.07), "gui"),
+        ((0.20, 0.65), "general"),  # shell-only subgoal just under the threshold
+        ((0.34, 0.21), None),  # both below the floor: no candidate is admissible
+        ((0.58, 0.45), None),  # no dominant candidate: the field stays ambiguous
+    ],
+)
+def test_dominant_candidate_is_dispatched_inside_the_absolute_threshold_dead_zone(scores, expected):
+    specs = [SubagentSpec("gui", "GUI", capabilities=("coordinate_actions",)), fixtures_coding()]
+    config = FastRouterConfig(fallback_agent=None)
+    decision = choose(signals(scores), specs, [], "o", config)
+    if expected is None:
+        assert decision.action == "return_to_slow"
+        assert decision.reason == "no_reliable_candidate"
+    else:
+        assert decision.action == "dispatch"
+        assert decision.reason == "relative_dominance_supported"
+        assert decision.agent_id == expected
+
+
+def test_relative_dominance_never_revives_a_failed_method():
+    specs = [SubagentSpec("gui", "GUI", capabilities=("coordinate_actions",)), fixtures_coding()]
+    attempt = SubgoalAttempt(
+        contract=fixtures.contract(agent_id="gui", subgoal_id="open-dialog"),
+        result=SubagentResult(
+            subgoal_id="open-dialog",
+            attempt_id="a",
+            outcome="failed",
+            exit_reason="action_failed",
+            summary="{}",
+        ),
+    )
+    config = FastRouterConfig(fallback_agent=None)
+    decision = choose(signals((0.68, 0.04), progress="blocked"), specs, [attempt], "o", config)
+    assert decision.action == "return_to_slow"
+    assert decision.reason == "no_reliable_candidate"
+
+
+def test_dominance_thresholds_are_configurable_without_naming_an_agent():
+    specs = [SubagentSpec("gui", "GUI", capabilities=("coordinate_actions",)), fixtures_coding()]
+    strict = FastRouterConfig(fallback_agent=None, min_capability_floor=0.7)
+    assert choose(signals((0.68, 0.04)), specs, [], "o", strict).action == "return_to_slow"
+    relaxed = FastRouterConfig(fallback_agent=None, min_capability_floor=0.3, dominance_margin=0.1)
+    assert choose(signals((0.34, 0.21)), specs, [], "o", relaxed).agent_id == "gui"
+    with pytest.raises(ValidationError):
+        FastRouterConfig(min_capability_floor=0.8, capability_threshold=0.7)
+    with pytest.raises(ValidationError):
+        FastRouterConfig(dominance_margin=0)
 
 
 @pytest.mark.parametrize("score", [True, float("nan"), float("inf"), -0.01, 1.01])
@@ -494,6 +570,89 @@ class FastRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(gui.requests[0].attempt_id, gui.requests[1].attempt_id)
         self.assertEqual(len(gui.requests[1].history), 1)
 
+    async def test_52_allowance_runs_50_child_calls_and_closing_router(self):
+        config = self.f.config.orchestration
+        config.subagent_steps_per_cycle = 52
+        config.max_model_calls = 54
+        gui = RoutedAgent("gui_jev", ["yielded"], calls=50)
+        self.register(gui)
+
+        result = await self.run_plan([signals((0.9,)), signals((0.9,), "done")])
+
+        cycle = result.steps[0].orchestration
+        self.assertEqual(len(gui.requests), 1)
+        self.assertEqual(gui.requests[0].contract.budget.max_model_calls, 50)
+        self.assertEqual(cycle.attempts[0].result.usage.model_calls, 50)
+        self.assertEqual(len(self.router.requests), 2)
+        self.assertEqual(cycle.routing[-1].reason, "subgoal_completion_claim")
+        self.assertEqual(cycle.usage.model_calls, 53)
+        self.assertEqual(self.ports.state.usage.model_calls, 54)
+
+    async def test_attempt_limit_still_allows_closing_completion(self):
+        self.f.config.orchestration.fast_router.max_attempts = 1
+        gui = RoutedAgent("gui_jev", ["yielded"])
+        self.register(gui)
+
+        result = await self.run_plan([signals((0.9,)), signals((0.9,), "done")])
+
+        self.assertEqual(result.status.value, "success")
+        self.assertEqual(len(self.router.requests), 2)
+        self.assertEqual(len(gui.requests), 1)
+        self.assertEqual(
+            result.steps[0].orchestration.routing[-1].reason, "subgoal_completion_claim"
+        )
+
+    async def test_attempt_limit_closing_evaluation_cannot_dispatch_again(self):
+        self.f.config.orchestration.fast_router.max_attempts = 1
+        gui = RoutedAgent("gui_jev", ["yielded"])
+        self.register(gui)
+
+        result = await self.run_plan([signals((0.9,)), signals((0.9,), "progressing")])
+
+        routing = result.steps[0].orchestration.routing
+        self.assertEqual(len(self.router.requests), 2)
+        self.assertEqual(len(gui.requests), 1)
+        self.assertEqual(routing[-2].action, "dispatch")
+        self.assertEqual(routing[-1].reason, "goal_attempt_limit")
+
+    async def test_zero_tool_budget_allows_read_only_closing_but_not_dispatch(self):
+        class ToolUsingAgent(RoutedAgent):
+            def __init__(self):
+                super().__init__("gui_jev", ["yielded"])
+                self.spec = SubagentSpec("gui_jev", "Tool fixture", required_tools=("fixture",))
+
+            async def execute_tool(self, name, arguments, *, max_seconds, request):
+                return {"ok": True, "delivery": "confirmed", "unsafe_to_replay": False}
+
+            async def run(self, request, runtime):
+                self.requests.append(request)
+                await runtime.execute("fixture", {}, tool_call_id="fixture-call")
+                observation = await runtime.observe()
+                return SubagentResult(
+                    subgoal_id=request.contract.subgoal_id,
+                    attempt_id=request.attempt_id,
+                    outcome="yielded",
+                    exit_reason="scripted",
+                    summary="One tool spent",
+                    evidence_refs=[observation["observation_id"]],
+                )
+
+        self.f.config.orchestration.max_tool_calls = 1
+        gui = ToolUsingAgent()
+        self.register(gui)
+
+        result = await self.run_plan([signals((0.9,)), signals((0.9,), "progressing")])
+
+        self.assertEqual(len(self.router.requests), 2)
+        self.assertEqual(len(gui.requests), 1)
+        self.assertEqual(self.ports.state.usage.tool_calls, 1)
+        closing = json.loads(self.router.requests[1]["state"])
+        self.assertEqual(closing["remaining_budget"]["max_tool_calls"], 0)
+        self.assertEqual(closing["attempts"][0]["result"]["outcome"], "yielded")
+        self.assertEqual(
+            result.steps[0].orchestration.routing[-1].reason, "goal_budget_exhausted"
+        )
+
     async def test_uncertain_write_returns_to_slow_without_rerouting(self):
         gui = RoutedAgent("gui_jev", ["blocked"], summary='{"unresolved_delivery": true}')
         general = RoutedAgent("general", ["achieved"])
@@ -504,6 +663,93 @@ class FastRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             result.steps[0].orchestration.routing[-1].reason, "unresolved_action_requires_verification"
         )
+
+    async def test_uncertain_slot_blocks_cross_cycle_writes_until_explicit_readback(self):
+        class SlotWriter(RoutedAgent):
+            def __init__(self):
+                super().__init__("gui", [])
+                self.spec = SubagentSpec(
+                    "gui", "fixture", required_tools=("input_text_slot", "read"),
+                    guarded_writes=("input_text_slot",),
+                )
+                self.sent = []
+                self.receipts = []
+
+            async def execute_tool(self, name, arguments, *, max_seconds, request):
+                self.sent.append(name)
+                if self.sent == ["input_text_slot"]:
+                    return {"ok": False, "delivery": "unknown", "unsafe_to_replay": True}
+                return {"ok": True, "delivery": "confirmed"}
+
+            async def run(self, request, runtime):
+                if request.contract.subgoal_id.startswith("blocked/"):
+                    await runtime.observe()
+                    await runtime.execute("read", {}, readonly=True)
+                receipt = await runtime.execute(
+                    "input_text_slot", {"slot_id": 0}, tool_call_id="fixture-slot"
+                )
+                self.receipts.append(receipt)
+                return SubagentResult(
+                    subgoal_id=request.contract.subgoal_id,
+                    attempt_id=request.attempt_id,
+                    outcome="achieved" if receipt["ok"] else "blocked",
+                    exit_reason="unsafe_to_replay" if receipt.get("unsafe_to_replay") else "fixture",
+                    summary=json.dumps(receipt),
+                )
+
+        def plan_attempt(goal_id):
+            return {"action": "CONTINUE", "contract": intent(subgoal_id=goal_id).model_dump()}
+
+        def resolve_from_readback(payload):
+            return {
+                **plan_attempt("after-readback"),
+                "verification": "The app's submission log confirms it received no new form submission",
+                "evidence_refs": [
+                    payload["observation"]["observation_id"],
+                    payload["pending_write"]["delivery_refs"]["not_delivered"],
+                ],
+            }
+
+        self.f.config.orchestration.max_cycles = 4
+        gui = SlotWriter()
+        self.register(gui)
+        result = await self.run_plan(
+            [signals((0.95,)), signals((0.95,)), signals((0.95,), "blocked"), signals((0.95,))],
+            actions=[
+                plan_attempt("first"), plan_attempt("blocked"), resolve_from_readback, {"action": "SUCCESS"},
+            ],
+        )
+        self.assertEqual(result.status.value, "success")
+        self.assertEqual(gui.sent, ["input_text_slot", "read", "input_text_slot"])
+        self.assertEqual(gui.receipts[1], {
+            "ok": False, "delivery": "not_sent", "error": "delivery_verification_required",
+        })
+        self.assertIsNone(self.ports.state.pending_write)
+
+    async def test_declared_capabilities_do_not_filter_router_candidates(self):
+        gui = RoutedAgent("gui", ["achieved"])
+        gui.spec = SubagentSpec("gui", "visual", capabilities=("coordinate_actions",))
+        general = RoutedAgent("general", ["achieved"])
+        general.spec = SubagentSpec("general", "coding", capabilities=("shell", "filesystem", "coding"))
+        self.f.config.orchestration.fast_router.require_declared_capabilities = True
+        self.register(gui, general)
+        result = await self.run_plan(
+            [signals((0.95, 0.1))],
+            actions=[
+                {"action": "CONTINUE", "contract": intent().model_dump()},
+                {
+                    "action": "CONTINUE",
+                    "contract": intent(required_capabilities=["shell", "filesystem"]).model_dump(),
+                },
+                {"action": "SUCCESS"},
+            ],
+        )
+        self.assertEqual(result.status.value, "success")
+        self.assertEqual(general.requests, [])
+        self.assertEqual(gui.requests[0].contract.required_capabilities, [])
+        self.assertEqual(gui.requests[0].intent.required_capabilities, ["shell", "filesystem"])
+        candidates = json.loads(self.router.requests[0]["state"])["candidates"]
+        self.assertEqual([item["agent_id"] for item in candidates], ["gui", "general"])
 
     async def test_progress_split_between_partial_and_complete_can_continue(self):
         gui = RoutedAgent("gui_jev", ["yielded", "achieved"])
@@ -585,6 +831,13 @@ class FastRoutingTest(unittest.IsolatedAsyncioTestCase):
         cycle = result.steps[0].orchestration
         self.assertEqual(cycle.final_verification.action, "SUCCESS")
         self.assertNotEqual(cycle.final_verification.observation_id, cycle.decision.observation_id)
+        first, final = self.f.model.prompts
+        first_wire = serialize_ump_to_openai_chat_payload(first)
+        final_wire = serialize_ump_to_openai_chat_payload(final)
+        self.assertEqual(final_wire[: len(first_wire)], first_wire)
+        self.assertEqual(final[0].content, first[0].content)
+        terminal = json.loads(final[-1].content[0].text)
+        self.assertIn("terminal verification", terminal["instruction"])
 
     async def test_planner_retry_keeps_current_observation_and_schema(self):
         runtime = self.f.make_runtime([])
@@ -615,6 +868,14 @@ class FastRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(prompts), 2)
         self.assertEqual(prompts[1][:-2], prompts[0])
         self.assertIn("stale observation", prompts[1][-1].content[0].text)
+        durable = ports._slow_conversation().snapshot()
+        self.assertTrue(
+            any(
+                message.role.value == "assistant"
+                and json.loads(message.content[0].text).get("observation_id") == "stale"
+                for message in durable
+            )
+        )
 
     async def test_local_model_limit_yields_and_can_continue_with_shared_budget(self):
         config = self.f.config.orchestration.fast_router
@@ -626,7 +887,8 @@ class FastRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts), 2)
         self.assertTrue(all(a.result.outcome == "yielded" for a in attempts))
         self.assertTrue(all(a.result.exit_reason == "subgoal_model_calls_limit" for a in attempts))
-        self.assertEqual(self.ports.state.usage.model_calls, 8)
+        # Two child calls and the attempt-limit closing evaluation are all metered.
+        self.assertEqual(self.ports.state.usage.model_calls, 9)
 
     async def test_router_preserves_last_global_call_for_slow(self):
         self.f.config.orchestration.max_model_calls = 2
@@ -637,6 +899,50 @@ class FastRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ports.state.usage.model_calls, 2)
         self.assertEqual(self.router.requests, [])
         self.assertEqual(gui.requests, [])
+
+    async def test_tool_policy_also_removes_capabilities_backed_by_filtered_tools(self):
+        gui = RoutedAgent("gui", ["achieved"])
+        gui.spec = SubagentSpec(
+            "gui",
+            "GUI with controlled text when available",
+            capabilities=("coordinate_actions", "slot_text_input"),
+            required_tools=("execute_pyautogui_code",),
+            optional_tools=("input_text_slot",),
+            capability_tools=(("slot_text_input", "input_text_slot"),),
+        )
+        self.register(gui)
+        self.f.config.orchestration.fast_router.allowed_tools = ["execute_pyautogui_code"]
+
+        result = await self.run_plan([signals((0.9,))])
+
+        self.assertEqual(result.status.value, "success")
+        candidate = json.loads(self.router.requests[0]["state"])["candidates"][0]
+        self.assertEqual(candidate["capabilities"], ["coordinate_actions"])
+        self.assertEqual(gui.requests[0].contract.allowed_tools, ["execute_pyautogui_code"])
+
+    async def test_slot_capability_requires_nonempty_bound_text(self):
+        gui = RoutedAgent("gui", ["achieved"])
+        gui.spec = SubagentSpec(
+            "gui",
+            "GUI with controlled text when available",
+            capabilities=("coordinate_actions", "slot_text_input"),
+            required_tools=("execute_pyautogui_code",),
+            optional_tools=("input_text_slot",),
+            capability_tools=(("slot_text_input", "input_text_slot"),),
+            capability_inputs=(("slot_text_input", "text"),),
+        )
+        self.register(gui)
+        self.f.config.orchestration.fast_router.allowed_tools = [
+            "execute_pyautogui_code",
+            "input_text_slot",
+        ]
+
+        result = await self.run_plan([signals((0.9,))])
+
+        self.assertEqual(result.status.value, "success")
+        candidate = json.loads(self.router.requests[0]["state"])["candidates"][0]
+        self.assertEqual(candidate["capabilities"], ["coordinate_actions"])
+        self.assertIn("input_text_slot", gui.requests[0].contract.allowed_tools)
 
     async def test_tool_policy_filters_candidates_before_model_or_execution(self):
         gui = RoutedAgent("gui_jev", ["achieved"])

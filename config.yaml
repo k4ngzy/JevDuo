@@ -42,13 +42,36 @@ harness:
   orchestration:
     fast_router:
       enabled: false
+      preferred_agent: gui
+      attempt_model_calls: 50
+      attempt_tool_calls: 60
+    slow_max_images: 8
+    slow_compact_images: 3
     min_subagent_steps: 30
     subagents:
       general:
         enabled: true
-        mode: hybrid
-      gui_jev:
+        mode: coding
+        max_steps: 300
+        fail_on_max_steps: false
+        coordinate_type: absolute
+        screen_size: [1920, 1080]
+        max_history_length: 100
+        history_type: thought_history
+        history_slide_chunk: 10
+        num_max_images: 8
+        num_compact_images: 3
+      gui:
         enabled: true
+        atomic_actions: true
+        coordinate_type: absolute
+        screen_size: [1920, 1080]
+        num_max_images: 8
+        num_compact_images: 3
+        max_history_length: null
+        history_slide_chunk: 10
+      gui_jev:
+        enabled: false
         trajectory:
           enabled: true
           screenshots: true
@@ -75,7 +98,7 @@ harness:
           verify_terminal: true
           startup_observation_retries: 3
     max_cycles: 20
-    subagent_steps_per_cycle: 50
+    subagent_steps_per_cycle: 60
     model_timeout_retries: 2
     max_model_calls: 1300
     max_tool_calls: 1000

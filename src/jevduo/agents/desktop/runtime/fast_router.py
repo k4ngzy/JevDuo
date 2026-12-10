@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 
 from jevduo.agentinfra.providers.token_usage import ModelUsageLedger
 from jevduo.subagents.protocol import RouteDecision, RoutingState, SlowDecision, SubgoalBudget
@@ -118,9 +119,18 @@ async def run_subgoal(ports, context, decision):
         dispatched = await dispatch(contract)
         return dispatched if dispatched.result is None else await finish(dispatched.result)
 
-    while len(routing.attempts) < config.max_attempts:
+    while True:
         budget = remaining()
-        if budget.max_seconds <= 0.001 or budget.max_model_calls < 2 or budget.max_tool_calls < 1:
+        attempt_limit_reached = len(routing.attempts) >= config.max_attempts
+        closing_only = result is not None and (attempt_limit_reached or budget.max_tool_calls < 1)
+        # After an attempt, one final call is enough for the closing evaluation;
+        # only a subsequent dispatch needs another reserved call or tool budget.
+        required_model_calls = 1 if result is not None else 2
+        if (
+            budget.max_seconds <= 0.001
+            or budget.max_model_calls < required_model_calls
+            or (result is None and budget.max_tool_calls < 1)
+        ):
             stop("goal_budget_exhausted")
             break
         if unresolved(result):
@@ -140,7 +150,9 @@ async def run_subgoal(ports, context, decision):
             except ValueError:
                 continue
             executors[spec.agent_id] = (contract, agent)
-            candidates.append(spec)
+            candidates.append(
+                replace(spec, capabilities=spec.capabilities_for(contract))
+            )
         if not candidates:
             stop("no_subagent_available")
             return DispatchResult(
@@ -267,6 +279,9 @@ async def run_subgoal(ports, context, decision):
         record(route)
         if route.action == "return_to_slow":
             break
+        if closing_only:
+            stop("goal_attempt_limit" if attempt_limit_reached else "goal_budget_exhausted")
+            break
         budget = remaining()
         if budget.max_model_calls < 2 or budget.max_tool_calls < 1 or budget.max_seconds <= 0.001:
             stop("goal_budget_exhausted")
@@ -290,6 +305,4 @@ async def run_subgoal(ports, context, decision):
         except TimeoutError:
             stop("fresh_observation_required")
             break
-    else:
-        stop("goal_attempt_limit")
     return await finish(result)

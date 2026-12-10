@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from nexau.archs.main_sub.execution.hooks import AfterModelHookInput, BeforeModelHookInput
 from nexau.archs.main_sub.execution.model_response import ModelResponse, ModelToolCall
-from nexau.core.messages import ImageBlock, Message, Role, ToolResultBlock, ToolUseBlock
+from nexau.core.messages import ImageBlock, Message, Role, TextBlock, ToolResultBlock, ToolUseBlock
 from PIL import Image
 
 from jevduo.agentinfra.providers.provider_payloads import build_provider_request_payload
@@ -29,10 +29,23 @@ from jevduo.core.config_base import OrchestrationConfig
 from jevduo.core.errors import MCPRegistryError
 from jevduo.core.models import AssistantToolCallRecord
 from jevduo.subagents.general.config import GeneralSubagentConfig
-from jevduo.subagents.general.environment import _WRAPPER, TOOL_MODELS, GeneralEnvironment, validate_gui_code
+from jevduo.subagents.general.coordinates import project_coordinates
+from jevduo.subagents.general.environment import (
+    _WRAPPER,
+    DISPLAY_VARIABLES,
+    TOOL_MODELS,
+    GeneralEnvironment,
+    validate_gui_code,
+)
 from jevduo.subagents.general.subagent import GeneralSubagent, active_screenshots, observation_message
-from jevduo.subagents.helpers import assistant_message, configure_tools
-from jevduo.subagents.protocol import OrchestrationState, SubagentRequest, SubagentResult, SubgoalIntent
+from jevduo.subagents.helpers import assistant_message, configure_tools, render_subagent_request
+from jevduo.subagents.protocol import (
+    OrchestrationState,
+    SubagentRequest,
+    SubagentResult,
+    SubgoalAttempt,
+    SubgoalIntent,
+)
 from tests import test_orchestration as fixtures
 
 
@@ -66,6 +79,7 @@ class GeneralSubagentTest(unittest.IsolatedAsyncioTestCase):
             OrchestrationConfig(max_model_calls=10), self.state, Journal(self.root / "log.jsonl")
         )
         self.prompts, self.surfaces = [], []
+        self.tool_descriptions = []
         self.observer = AsyncMock(
             return_value={"observation_id": "after", "screenshot_path": str(self.picture)}
         )
@@ -86,6 +100,7 @@ class GeneralSubagentTest(unittest.IsolatedAsyncioTestCase):
             charge()
             self.prompts.append(messages)
             self.surfaces.append({item["name"] for item in tools})
+            self.tool_descriptions.append({item["name"]: item["description"] for item in tools})
             return next(replies)
 
         runtime = ScopedRuntime(
@@ -114,8 +129,11 @@ class GeneralSubagentTest(unittest.IsolatedAsyncioTestCase):
         await self.agent.run(self.request, runtime)
 
         payload = json.loads(self.prompts[0][1].content[0].text)
-        self.assertEqual(payload["intent"], self.request.intent.model_dump())
-        self.assertEqual(payload["contract"]["agent_input"], {})
+        self.assertNotIn("intent", payload)
+        self.assertNotIn("history", payload)
+        self.assertEqual(payload["application"], "LibreOffice Writer")
+        self.assertEqual(payload["text_slots"], [{"slot_id": 0, "text": "  中文\ntext  "}])
+        self.assertNotIn("agent_input", payload["contract"])
 
     async def test_gui_and_shell_replay_real_results_with_correlated_ids_and_images(self):
         runtime = self.runtime(
@@ -213,8 +231,11 @@ class GeneralSubagentTest(unittest.IsolatedAsyncioTestCase):
             ["original write", read_command],
         )
         context = json.loads(self.prompts[-1][1].content[0].text)
-        self.assertEqual(context["history"], self.request.history)
-        self.assertTrue(json.loads(context["history"][0]["subagent_result"]["summary"])["unresolved_delivery"])
+        self.assertNotIn("history", context)
+        self.assertEqual(self.request.history[0]["subagent_result"]["attempt_id"], "attempt")
+        self.assertTrue(
+            json.loads(self.request.history[0]["subagent_result"]["summary"])["unresolved_delivery"]
+        )
 
     async def test_gui_action_history_does_not_prevent_general_state_inspection(self):
         for unresolved in (False, True):
@@ -477,6 +498,471 @@ class GeneralSubagentTest(unittest.IsolatedAsyncioTestCase):
             assistant_message(SimpleNamespace(trace_state=state, response_text=""))
 
 
+    def test_pr494_coordinate_projection_preserves_literal_gui_contract(self):
+        cases = (
+            ("relative", "pyautogui.click(0.5, 0.5)", "pyautogui.click(32, 24)"),
+            ("qwen25", "pyautogui.click(500, 500)", "pyautogui.click(32, 24)"),
+            ("relative", "pyautogui.moveTo(x=-0.1, y=1.5)", "pyautogui.moveTo(x=0, y=47)"),
+            ("qwen25", "pyautogui.click((500, 500))", "pyautogui.click((32, 24))"),
+        )
+        for coordinate_type, code, expected in cases:
+            with self.subTest(coordinate_type=coordinate_type, code=code):
+                projected = project_coordinates(code, (64, 48), coordinate_type)
+                self.assertEqual(projected, expected)
+                validate_gui_code(projected)
+        absolute = "pyautogui.click(0.5, 0.5)"
+        self.assertEqual(project_coordinates(absolute, (64, 48), "absolute"), absolute)
+
+    async def test_normalized_coordinates_use_actual_observation_size(self):
+        agent = GeneralSubagent(
+            GeneralSubagentConfig(enabled=True, coordinate_type="relative"), self.desktop
+        )
+        runtime = self.runtime(
+            [
+                tool("execute_pyautogui_code", {"code": "pyautogui.click(0.5, 0.5)"}),
+                tool("finish_task", {"status": "success", "answer": "clicked"}),
+            ]
+        )
+        await agent.run(self.request, runtime)
+        self.assertEqual(self.executor.await_args_list[0].args[1]["code"], "pyautogui.click(32, 24)")
+        self.assertIn("0 to 1", self.tool_descriptions[0]["execute_pyautogui_code"])
+
+    async def test_local_max_steps_and_failure_policy(self):
+        for fail_on_max_steps, outcome, executions in ((False, "yielded", 1), (True, "blocked", 0)):
+            with self.subTest(fail_on_max_steps=fail_on_max_steps):
+                self.executor.reset_mock()
+                agent = GeneralSubagent(
+                    GeneralSubagentConfig(
+                        enabled=True, max_steps=1, fail_on_max_steps=fail_on_max_steps
+                    ),
+                    self.desktop,
+                )
+                runtime = self.runtime([tool("wait_for_state", {"seconds": 1})])
+                result = await agent.run(self.request, runtime)
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(result.exit_reason, "max_steps_exhausted")
+                self.assertEqual(self.executor.await_count, executions)
+
+    def test_pr494_history_window_preserves_complete_tool_transactions(self):
+        agent = GeneralSubagent(
+            GeneralSubagentConfig(
+                enabled=True,
+                max_history_length=2,
+                history_slide_chunk=1,
+                history_type="screenshot_history",
+                num_max_images=10,
+            ),
+            self.desktop,
+        )
+        messages = [
+            Message(role=Role.SYSTEM, content=[]),
+            Message(role=Role.USER, content=[]),
+            observation_message(self.request.observation),
+        ]
+        for index in range(4):
+            assistant = tool("run_command", {"command": "pwd"}, str(index))
+            assistant.metadata["reasoning"] = [{"type": "reasoning", "summary": []}]
+            messages.extend(
+                [
+                    assistant,
+                    Message(
+                        role=Role.TOOL,
+                        content=[ToolResultBlock(tool_use_id=str(index), content="actual")],
+                    ),
+                    observation_message(self.request.observation),
+                ]
+            )
+        projected = agent._model_messages(messages)
+        assistant_ids = [
+            block.id
+            for message in projected
+            if message.role == Role.ASSISTANT
+            for block in message.content
+            if isinstance(block, ToolUseBlock)
+        ]
+        result_ids = [
+            block.tool_use_id
+            for message in projected
+            for block in message.content
+            if isinstance(block, ToolResultBlock)
+        ]
+        self.assertEqual(assistant_ids, ["2", "3"])
+        self.assertEqual(result_ids, assistant_ids)
+        self.assertTrue(all(not message.metadata.get("reasoning") for message in projected))
+
+    def test_pr494_image_compaction_retains_tool_results(self):
+        messages = []
+        for index in range(8):
+            messages.extend(
+                [
+                    tool("run_command", {"command": "pwd"}, str(index)),
+                    Message(
+                        role=Role.TOOL,
+                        content=[ToolResultBlock(tool_use_id=str(index), content="actual")],
+                    ),
+                    observation_message(self.request.observation),
+                ]
+            )
+        projected = active_screenshots(messages, max_images=3, compact_images=1)
+        blocks = [block for message in projected for block in message.content]
+        self.assertEqual(sum(isinstance(block, ImageBlock) for block in blocks), 1)
+        self.assertEqual(sum(isinstance(block, ToolResultBlock) for block in blocks), 8)
+
+    def test_chunked_image_compaction_keeps_stable_prefixes_between_events(self):
+        for total, expected in ((8, 8), (9, 3), (10, 4), (13, 7), (14, 3)):
+            with self.subTest(total=total):
+                messages = [
+                    Message(
+                        role=Role.USER,
+                        content=[TextBlock(text=f"observation-{index}"), ImageBlock(url=f"image-{index}")],
+                    )
+                    for index in range(total)
+                ]
+                projected = active_screenshots(messages, max_images=8, compact_images=3)
+                self.assertEqual(
+                    sum(
+                        isinstance(block, ImageBlock)
+                        for message in projected
+                        for block in message.content
+                    ),
+                    expected,
+                )
+                self.assertEqual(
+                    [
+                        block.text
+                        for message in projected
+                        for block in message.content
+                        if hasattr(block, "text")
+                    ],
+                    [f"observation-{index}" for index in range(total)],
+                )
+                self.assertTrue(
+                    all(
+                        any(isinstance(block, ImageBlock) for block in message.content)
+                        for message in messages
+                    )
+                )
+
+    async def test_tool_result_limit_only_changes_model_replay(self):
+        agent = GeneralSubagent(
+            GeneralSubagentConfig(enabled=True, tool_result_max_chars=100), self.desktop
+        )
+        self.executor.return_value = {
+            "ok": True,
+            "stdout": "x" * 2000,
+            "stderr": "",
+            "returncode": 0,
+            "timed_out": False,
+        }
+        runtime = self.runtime(
+            [
+                tool("run_command", {"command": "produce-output"}),
+                tool("finish_task", {"status": "success", "answer": "inspected"}),
+            ]
+        )
+        result = await agent.run(self.request, runtime)
+        replayed = next(
+            block
+            for message in self.prompts[-1]
+            for block in message.content
+            if isinstance(block, ToolResultBlock)
+        )
+        payload = json.loads(replayed.content)
+        self.assertTrue(payload["stdout_truncated"])
+        self.assertIn("tool_result_max_chars=100", payload["stdout"])
+        summary = json.loads(result.summary)
+        self.assertEqual(len(summary["tool_results"][0]["result"]["stdout"]), 2000)
+
+    async def test_coding_mode_has_no_images_or_internal_observation(self):
+        agent = GeneralSubagent(GeneralSubagentConfig(enabled=True, mode="coding"), self.desktop)
+        self.request.contract.allowed_tools = ["run_command", "wait_for_state"]
+        self.request.contract.required_capabilities = ["shell"]
+        self.picture.write_text("not an image; coding must not read it")
+        runtime = self.runtime(
+            [
+                tool("run_command", {"command": "printf coding"}, "command"),
+                tool("finish_task", {"status": "success", "answer": "computed"}, "finish"),
+            ]
+        )
+
+        result = await agent.run(self.request, runtime)
+
+        self.assertEqual(result.outcome, "achieved")
+        self.assertEqual(result.last_observation, {})
+        self.assertEqual(result.evidence_refs, ["before"])
+        self.assertTrue(json.loads(result.summary)["no_internal_observation"])
+        self.observer.assert_not_awaited()
+        self.assertEqual(self.surfaces[0], {"run_command", "wait_for_state", "finish_task"})
+        self.assertFalse(
+            any(
+                isinstance(block, ImageBlock)
+                for messages in self.prompts
+                for message in messages
+                for block in message.content
+            )
+        )
+        system = self.prompts[0][0].content[0].text
+        self.assertNotIn("PyAutoGUI", system)
+        self.assertNotIn("screenshot", system.casefold())
+        payload = json.loads(self.prompts[0][1].content[0].text)
+        self.assertNotIn("screenshot_path", payload["observation"])
+        self.assertEqual(agent.spec.capabilities, ("shell", "filesystem", "coding"))
+        self.assertEqual(agent.spec.required_tools, ("run_command",))
+        self.assertEqual(agent.spec.optional_tools, ("wait_for_state",))
+        self.assertFalse(agent.spec.retain_history)
+
+    async def test_coding_mode_rejects_visual_tools_without_execution(self):
+        agent = GeneralSubagent(GeneralSubagentConfig(enabled=True, mode="coding"), self.desktop)
+        self.request.contract.allowed_tools = ["run_command"]
+        runtime = self.runtime(
+            [
+                tool("take_screenshot", {}, "visual"),
+                tool("finish_task", {"status": "failure", "answer": "not available"}, "finish"),
+            ]
+        )
+
+        result = await agent.run(self.request, runtime)
+
+        self.assertEqual(result.outcome, "blocked")
+        self.executor.assert_not_awaited()
+        self.observer.assert_not_awaited()
+        receipt = next(
+            block
+            for message in self.prompts[-1]
+            for block in message.content
+            if isinstance(block, ToolResultBlock)
+        )
+        self.assertEqual(json.loads(receipt.content)["delivery"], "not_sent")
+
+    async def test_coding_mode_does_not_accept_an_appended_capture(self):
+        agent = GeneralSubagent(GeneralSubagentConfig(enabled=True, mode="coding"), self.desktop)
+        self.request.contract.allowed_tools = ["run_command"]
+        runtime = self.runtime(
+            [
+                Message(
+                    role=Role.ASSISTANT,
+                    content=[
+                        ToolUseBlock(id="action", name="run_command", input={"command": "printf no"}),
+                        ToolUseBlock(id="capture", name="take_screenshot", input={}),
+                    ],
+                ),
+                tool("finish_task", {"status": "failure", "answer": "protocol corrected"}, "finish"),
+            ]
+        )
+
+        await agent.run(self.request, runtime)
+
+        self.executor.assert_not_awaited()
+        self.observer.assert_not_awaited()
+        receipts = [
+            block
+            for message in self.prompts[-1]
+            for block in message.content
+            if isinstance(block, ToolResultBlock)
+        ]
+        self.assertEqual([block.tool_use_id for block in receipts], ["action", "capture"])
+        self.assertTrue(all(json.loads(block.content)["delivery"] == "not_sent" for block in receipts))
+
+    async def test_coding_finish_only_turn_retains_latest_receipt_and_handoff(self):
+        agent = GeneralSubagent(
+            GeneralSubagentConfig(
+                enabled=True,
+                mode="coding",
+                max_history_length=1,
+                history_slide_chunk=10,
+            ),
+            self.desktop,
+        )
+        self.request.contract.allowed_tools = ["run_command"]
+        self.request.contract.budget.max_model_calls = 3
+        runtime = self.runtime(
+            [
+                tool("run_command", {"command": "printf first"}, "first"),
+                tool("run_command", {"command": "printf second"}, "second"),
+                tool("finish_task", {"status": "success", "answer": "done"}, "finish"),
+            ]
+        )
+
+        result = await agent.run(self.request, runtime)
+
+        self.assertEqual(result.outcome, "achieved")
+        self.assertEqual(self.surfaces[-1], {"finish_task"})
+        final_prompt = json.dumps(
+            [
+                message.model_dump(mode="json")
+                for message in self.prompts[-1]
+            ],
+            ensure_ascii=False,
+        )
+        self.assertIn("printf second", final_prompt)
+        self.assertIn('"tool_use_id": "second"', final_prompt)
+        self.assertIn("Your execution budget is ending", final_prompt)
+        self.assertNotIn('"tool_use_id": "first"', final_prompt)
+        self.observer.assert_not_awaited()
+
+    def test_coding_history_projection_uses_the_real_prefix(self):
+        agent = GeneralSubagent(
+            GeneralSubagentConfig(
+                enabled=True,
+                mode="coding",
+                max_history_length=2,
+                history_slide_chunk=1,
+                history_type="screenshot_history",
+                num_max_images=10,
+            ),
+            self.desktop,
+        )
+        messages = [Message(role=Role.SYSTEM, content=[]), Message(role=Role.USER, content=[])]
+        for index in range(4):
+            messages.extend(
+                [
+                    tool("run_command", {"command": "pwd"}, str(index)),
+                    Message(
+                        role=Role.TOOL,
+                        content=[ToolResultBlock(tool_use_id=str(index), content="actual")],
+                    ),
+                ]
+            )
+
+        projected = agent._model_messages(messages)
+
+        self.assertEqual(projected[:2], messages[:2])
+        assistant_ids = [
+            block.id
+            for message in projected
+            if message.role == Role.ASSISTANT
+            for block in message.content
+            if isinstance(block, ToolUseBlock)
+        ]
+        result_ids = [
+            block.tool_use_id
+            for message in projected
+            for block in message.content
+            if isinstance(block, ToolResultBlock)
+        ]
+        self.assertEqual(assistant_ids, ["2", "3"])
+        self.assertEqual(result_ids, assistant_ids)
+        agent.config.history_slide_chunk = 10
+        coarse = agent._model_messages(messages)
+        self.assertEqual(
+            [
+                block.id
+                for message in coarse
+                for block in message.content
+                if isinstance(block, ToolUseBlock)
+            ],
+            ["3"],
+        )
+        agent.config.max_history_length = 1
+        agent.config.history_slide_chunk = 10
+        messages.append(Message(role=Role.USER, content=[TextBlock(text="Call finish_task now")]))
+        projected = agent._model_messages(messages)
+        self.assertEqual(projected[:2], messages[:2])
+        self.assertEqual(
+            [
+                block.id
+                for message in projected
+                for block in message.content
+                if isinstance(block, ToolUseBlock)
+            ],
+            ["3"],
+        )
+        self.assertEqual(
+            [
+                block.tool_use_id
+                for message in projected
+                for block in message.content
+                if isinstance(block, ToolResultBlock)
+            ],
+            ["3"],
+        )
+        self.assertEqual(projected[-1].content[0].text, "Call finish_task now")
+
+    def test_request_projection_keeps_only_recent_compact_attempts(self):
+        self.request.history = [{"large": "full internal history"}]
+        self.request.intent = SubgoalIntent(
+            subgoal_id="goal",
+            goal="Apply exact values",
+            success_criteria=["Done"],
+            budget=self.request.contract.budget,
+            application="Editor",
+            text=["exact"],
+        )
+        self.request.contract.subgoal_id = "goal/attempt-4"
+        self.request.prior_attempts = []
+        for index, outcome in enumerate(("achieved", "yielded", "blocked"), start=1):
+            contract = self.request.contract.model_copy(deep=True)
+            contract.subgoal_id = f"goal/attempt-{index}"
+            self.request.prior_attempts.append(
+                SubgoalAttempt(
+                    contract=contract,
+                    result=SubagentResult(
+                        subgoal_id=contract.subgoal_id,
+                        attempt_id=f"a-{index}",
+                        outcome=outcome,
+                        exit_reason=f"reason-{index}",
+                        summary=json.dumps(
+                            {
+                                "message": f"summary-{index}",
+                                "unresolved_delivery": outcome == "blocked",
+                                "tool_results": [{"secret": "not projected"}],
+                            }
+                        ),
+                    ),
+                )
+            )
+
+        original = self.request.model_dump(mode="json")
+        strict_slots = json.loads(render_subagent_request(self.request, include_text_slots=True))
+        self.assertNotIn("text_slots", strict_slots)
+        projected = json.loads(
+            render_subagent_request(
+                self.request, include_text_slots=True, include_intent_text=True
+            )
+        )
+
+        self.assertEqual(self.request.model_dump(mode="json"), original)
+        self.assertNotIn("history", projected)
+        self.assertNotIn("intent", projected)
+        self.assertEqual(projected["application"], "Editor")
+        self.assertEqual(projected["text_slots"], [{"slot_id": 0, "text": "exact"}])
+        self.assertEqual(len(projected["prior_attempts"]), 2)
+        self.assertEqual(
+            [json.loads(item["summary"])["message"] for item in projected["prior_attempts"]],
+            ["summary-2", "summary-3"],
+        )
+        self.assertNotIn("secret", json.dumps(projected))
+        self.assertTrue(json.loads(projected["prior_attempts"][-1]["summary"])["unresolved_delivery"])
+
+    def test_internal_pr494_config_is_not_exposed_as_slow_budget(self):
+        config = GeneralSubagentConfig(
+            max_steps=300,
+            coordinate_type="qwen25",
+            max_history_length=100,
+            num_max_images=100,
+            num_compact_images=10,
+        )
+        self.assertEqual(config.model_dump(), {"enabled": False, "mode": "hybrid"})
+        self.assertEqual(
+            (GeneralSubagentConfig().num_max_images, GeneralSubagentConfig().num_compact_images),
+            (8, 3),
+        )
+        with self.assertRaises(ValueError):
+            GeneralSubagentConfig(num_max_images=2, num_compact_images=3)
+        with self.assertRaises(ValueError):
+            GeneralSubagentConfig(num_max_images=3, num_compact_images=3)
+
+    def test_desktop_control_guard_is_opt_in_coding_only_and_stays_out_of_the_schema(self):
+        self.assertFalse(GeneralSubagentConfig().forbid_desktop_control)
+        guarded = GeneralSubagentConfig(enabled=True, mode="coding", forbid_desktop_control=True)
+        # exclude=True keeps the guard out of the serialized budget the Slow model sees.
+        self.assertEqual(guarded.model_dump(), {"enabled": True, "mode": "coding"})
+        self.assertNotIn("forbid_desktop_control", guarded.model_dump_json())
+        for mode in ("hybrid", "gui"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "mode=coding"):
+                GeneralSubagentConfig(mode=mode, forbid_desktop_control=True)
+
+
 class GeneralEnvironmentTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.environment = GeneralEnvironment(
@@ -521,6 +1007,17 @@ class GeneralEnvironmentTest(unittest.IsolatedAsyncioTestCase):
         with self.mock_http(self.response), self.assertRaisesRegex(ValueError, "GUI mode"):
             await self.environment.execute("run_command", {"command": "forbidden"})
         self.assertEqual(self.requests, [])
+
+    async def test_coding_environment_allows_shell_and_rejects_gui_before_posting(self):
+        self.environment.mode = "coding"
+        with self.mock_http(self.response):
+            await self.environment.execute("run_command", {"command": "printf coding"})
+        self.assertEqual(len(self.requests), 1)
+        with self.assertRaisesRegex(ValueError, "coding mode"):
+            await self.environment.execute(
+                "execute_pyautogui_code", {"code": "pyautogui.click(1, 2)"}
+            )
+        self.assertEqual(len(self.requests), 1)
 
     async def test_uds_failure_preserves_diagnostics_and_uncertainty(self):
         for reply, error_type, message in (
@@ -614,6 +1111,59 @@ class GeneralEnvironmentTest(unittest.IsolatedAsyncioTestCase):
             await self.environment.execute("run_command", {"command": "one", "timeout": 90}, max_seconds=3)
         spec = json.loads(json.loads(self.requests[0].content)["command"][-1])
         self.assertLessEqual(spec["timeout"], 2)
+
+    async def test_default_coding_delivery_keeps_the_display_environment_intact(self):
+        self.environment.mode = "coding"
+        with self.mock_http(self.response):
+            await self.environment.execute("run_command", {"command": "printf coding"})
+        spec = json.loads(json.loads(self.requests[0].content)["command"][-1])
+        self.assertEqual(spec["argv"], ["bash", "-lc", "printf coding"])
+
+    async def test_forbidden_desktop_control_strips_display_from_every_guest_command(self):
+        environment = GeneralEnvironment(
+            DesktopPolicyConfig(
+                backend="osworld", osworld={"vm_ip": "current-task-vm", "server_port": 5050}
+            ),
+            mode="coding",
+            forbid_desktop_control=True,
+        )
+        with self.mock_http(self.response):
+            await environment.execute("run_command", {"command": "xdotool key Return"})
+        spec = json.loads(json.loads(self.requests[0].content)["command"][-1])
+        self.assertEqual(
+            spec["argv"],
+            ["env", "-u", "DISPLAY", "-u", "XAUTHORITY", "-u", "WAYLAND_DISPLAY",
+             "bash", "-lc", "xdotool key Return"],
+        )
+
+    def test_display_stripped_argv_actually_hides_the_display_from_the_child(self):
+        environment = GeneralEnvironment(
+            DesktopPolicyConfig(
+                backend="osworld", osworld={"vm_ip": "current-task-vm", "server_port": 5050}
+            ),
+            mode="coding",
+            forbid_desktop_control=True,
+        )
+        unset = [token for name in DISPLAY_VARIABLES for token in ("-u", name)]
+        parent = {**os.environ, "DISPLAY": ":0", "XAUTHORITY": "/tmp/xauth", "WAYLAND_DISPLAY": "wl-0"}
+        command = 'printf "%s|%s|%s" "$DISPLAY" "$XAUTHORITY" "$WAYLAND_DISPLAY"'
+        with tempfile.TemporaryDirectory() as cwd:
+            for argv, expected in (
+                (["bash", "-lc", command], ":0|/tmp/xauth|wl-0"),
+                (["env", *unset, "bash", "-lc", command], "||"),
+            ):
+                with self.subTest(argv=argv[0]):
+                    spec = {"argv": argv, "cwd": cwd, "timeout": 5}
+                    response = subprocess.run(
+                        [sys.executable, "-c", _WRAPPER, json.dumps(spec)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env=parent,
+                    )
+                    self.assertEqual(json.loads(response.stdout)["stdout"], expected)
+        self.assertTrue(environment.forbid_desktop_control)
 
     def test_guest_wrapper_output_truncation_and_timeout_with_isolated_children(self):
         with tempfile.TemporaryDirectory() as cwd:

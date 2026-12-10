@@ -35,7 +35,7 @@ class UserClarificationSubagent(BaseSubagent):
 
     async def run(self, request, runtime):
         arguments = Question.model_validate(request.contract.agent_input).model_dump()
-        reply = await runtime.execute("ask_user", arguments, sensitive=True)
+        reply = await runtime.execute("ask_user", arguments, sensitive=True, readonly=True)
         return SubagentResult(
             subgoal_id=request.contract.subgoal_id,
             attempt_id=request.attempt_id,

@@ -12,6 +12,7 @@ cycle、attempt 和时间。账本不包含鉴权头或 key；原始输入输出
 | `slow` | `routing` | Slow 路由及核验 |
 | `fast_router` | `routing` | 可选 Fast Router 路由选择 |
 | `general` | `tools` | 通用子 agent 推理 |
+| `gui` | `tools` | 像素 GUI 与受控文本槽位子 agent 推理 |
 | `gui_jev` | `selection` | Jev 候选选择，包括应用选择和风险问题 |
 | `gui_jev` | `text` | Jev 文本填写回调；虽共用主模型，费用归 Jev |
 
@@ -51,7 +52,7 @@ cycle、attempt 和时间。账本不包含鉴权头或 key；原始输入输出
 失败回复和无法解析的模型回答仍计入已收到的 usage；不会为了记账重发请求。
 汇总只统计 actor，官方评分模型不混入 Agent 账本。损坏尾行保留可读前缀并报告 warning。
 
-流式响应未在此账本中收集；本仓库当前 Slow、`general`、`gui_jev` 配置均为非流式。
+流式响应未在此账本中收集；本仓库当前 Slow、`general`、`gui`、`gui_jev` 配置均为非流式。
 
 可选的[官方用户模拟器通道](USER_INTERACTION.md)在环境层独立配置与计费，历史独立 usage 文件汇总在
 `external_services`，不混入 actor 总量。逐次调用导出以 `scope` 区分两者。
